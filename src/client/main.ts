@@ -102,6 +102,11 @@ function send(type: string, payload?: Record<string, unknown>): void {
 function handleServerMessage(msg: { type: string; payload: Record<string, unknown> }): void {
   if (msg.type === "error") {
     state.error = String(msg.payload.message ?? "Error");
+    if (/Sala no encontrada|Sesión no encontrada/i.test(state.error)) {
+      localStorage.removeItem(STORAGE_KEY);
+      state.private = null;
+      state.screen = "home";
+    }
     render();
     setTimeout(() => {
       state.error = null;
@@ -119,6 +124,7 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
       playerId: String(msg.payload.playerId),
       token,
     };
+    render();
     const savedNotes = localStorage.getItem(notesStorageKey(code));
     if (savedNotes) send("update_notes", { notes: savedNotes });
   }
