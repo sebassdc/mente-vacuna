@@ -91,6 +91,19 @@ export class GameRoom {
     if (p) p.connected = false;
   }
 
+  removePlayer(playerId: string): boolean {
+    const player = this.players.get(playerId);
+    if (!player || this.phase !== "lobby") return false;
+    const wasHost = player.isHost;
+    this.players.delete(playerId);
+    if (wasHost) {
+      const next = [...this.players.values()].find((p) => !p.isBot) ?? [...this.players.values()][0];
+      if (next) next.isHost = true;
+    }
+    if (this.players.size > 0) this.vaqueroIndex %= this.players.size;
+    return true;
+  }
+
   canStart(): boolean {
     return this.players.size >= 3 && this.phase === "lobby";
   }

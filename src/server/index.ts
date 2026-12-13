@@ -197,6 +197,15 @@ function handleMessage(
   if (!me) return;
 
   switch (type) {
+    case "leave_room": {
+      if (room.removePlayer(me.id)) {
+        playerSocket.delete(me.id);
+        socketPlayer.delete(ws);
+        send(ws, "left_room", {});
+        broadcast(room);
+      }
+      break;
+    }
     case "update_settings": {
       if (!me.isHost) break;
       const s = payload.settings as Partial<LobbySettings> | undefined;

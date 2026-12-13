@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { GameRoom } from "./room.js";
 
 describe("agrupación de sala", () => {
+  it("permite salir en lobby y reasigna anfitrión", () => {
+    const room = new GameRoom("TEST2");
+    const host = room.addPlayer("Host", true);
+    const guest = room.addPlayer("Guest", false);
+    expect(room.removePlayer(host.id)).toBe(true);
+    expect(room.players.has(host.id)).toBe(false);
+    expect(room.players.get(guest.id)?.isHost).toBe(true);
+  });
+
   it("sugiere fusionar respuestas parecidas y permite separar", () => {
     const room = new GameRoom("TEST1");
     const a = room.addPlayer("A", true);

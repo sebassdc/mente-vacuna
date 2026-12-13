@@ -128,6 +128,14 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     const savedNotes = localStorage.getItem(notesStorageKey(code));
     if (savedNotes) send("update_notes", { notes: savedNotes });
   }
+  if (msg.type === "left_room") {
+    localStorage.removeItem(STORAGE_KEY);
+    state.room = null;
+    state.private = null;
+    state.screen = "home";
+    render();
+    return;
+  }
   if (msg.type === "state") {
     state.room = msg.payload.public as RoomPublicState;
     const priv = msg.payload.private as PrivateState | undefined;
@@ -295,6 +303,7 @@ function renderGame(): void {
         </p>
       </div>
       <button type="button" class="btn btn-ghost" id="btn-rules-game" style="padding:0.4rem">?</button>
+      <button type="button" class="btn btn-danger" id="btn-leave" style="padding:0.4rem 0.7rem">Salir</button>
     </header>
     ${phaseBlock}
     <section class="card">
@@ -304,7 +313,7 @@ function renderGame(): void {
           .map(
             (p) => `
           <div class="player-chip ${p.isVaquero ? "vaquero" : ""} ${!p.connected ? "disconnected" : ""}">
-            <div>${escapeHtml(p.name)}${p.isVaquero ? " 🤠" : ""}</div>
+            <div>${escapeHtml(p.name)}${p.id === state.private?.playerId ? " <span class=you-badge>Tú</span>" : ""}${p.isVaquero ? " 🤠" : ""}</div>
             <div class="cows">🐮 ${p.cowCount}${p.hasPinkCow ? '<span class="pink-badge">Vaca Rosa</span>' : ""}</div>
             ${room.phase === "secret_answer" ? `<small>${p.hasSubmitted ? "✓ Listo" : "…"}</small>` : ""}
           </div>`,
@@ -330,6 +339,9 @@ function renderGame(): void {
     render();
   };
   document.getElementById("btn-rules-game")!.onclick = () => showRulesModal();
+  document.getElementById("btn-leave")!.onclick = () => {
+    if (window.confirm("¿Salir de esta sala? Podrás crear o unirte a otra después.")) send("leave_room");
+  };
   document.getElementById("notes-fab")!.onclick = () => {
     document.getElementById("notes-drawer")!.classList.add("open");
   };

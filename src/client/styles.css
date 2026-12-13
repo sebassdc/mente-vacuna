@@ -98,6 +98,8 @@ h3 {
   color: var(--pasture-dark);
   border: 2px solid var(--pasture);
 }
+.btn-danger { background:#fff0f0; color:#b33939; border:2px solid #e6a3a3; }
+.you-badge { display:inline-block; font-size:.68rem; background:#dff3e0; color:var(--pasture-dark); border-radius:999px; padding:.08rem .38rem; margin-left:.25rem; font-weight:800; }
 
 .btn:disabled {
   opacity: 0.45;
