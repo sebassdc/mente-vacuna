@@ -93,10 +93,14 @@ function connectSocket(): void {
   };
 }
 
-function send(type: string, payload?: Record<string, unknown>): void {
+function send(type: string, payload?: Record<string, unknown>): boolean {
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type, payload }));
+    return true;
   }
+  state.error = "La conexión aún no está lista. Espera un momento y vuelve a intentarlo.";
+  render();
+  return false;
 }
 
 function handleServerMessage(msg: { type: string; payload: Record<string, unknown> }): void {
@@ -183,14 +187,14 @@ function renderHome(): void {
         <input id="name-input" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
       </div>
       <div class="row">
-      <button class="btn btn-primary" id="btn-create" ${!state.connected ? "disabled" : ""}>Crear sala</button>
+      <button type="button" class="btn btn-primary" id="btn-create" ${!state.connected ? "disabled" : ""}>Crear sala</button>
       </div>
       <hr style="margin:1.25rem 0;border:none;border-top:2px dashed #dfe6e9" />
       <div class="field">
         <label for="code-input">Código de sala</label>
         <input id="code-input" maxlength="6" placeholder="ABCDE" value="${escapeHtml(joinCode)}" />
       </div>
-      <button class="btn btn-secondary" id="btn-join" style="width:100%" ${!state.connected ? "disabled" : ""}>Unirse</button>
+      <button type="button" class="btn btn-secondary" id="btn-join" style="width:100%" ${!state.connected ? "disabled" : ""}>Unirse</button>
       <p style="margin-top:1rem;font-size:0.9rem;opacity:0.8">
         <button class="btn btn-ghost" type="button" id="btn-rules" style="padding:0.4rem 0.8rem;font-size:0.85rem">¿Cómo se juega?</button>
       </p>

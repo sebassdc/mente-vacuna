@@ -131,6 +131,7 @@ function handleMessage(
       token: player.token,
       joinUrl: `/join/${room.code}`,
     });
+    send(ws, "state", { public: room.toPublic(player.id), private: { playerId: player.id, token: player.token, notes: room.getPrivateNotes(player.id) } });
     broadcast(room);
     return;
   }
@@ -154,6 +155,7 @@ function handleMessage(
       token: player.token,
       joinUrl: `/join/${room.code}`,
     });
+    send(ws, "state", { public: room.toPublic(player.id), private: { playerId: player.id, token: player.token, notes: room.getPrivateNotes(player.id) } });
     broadcast(room);
     return;
   }
