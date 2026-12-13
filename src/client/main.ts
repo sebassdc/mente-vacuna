@@ -20,7 +20,7 @@ interface AppState {
 const STORAGE_KEY = "mente-vacuna-session";
 
 function notesStorageKey(code: string): string {
-  return `mente-vacuna-notas-${code}`;
+  return `mente-vacuna-notas-${code}-${state.private?.token ?? "sesion"}`;
 }
 
 function loadSession(): { code: string; token: string; name: string } | null {
@@ -221,8 +221,8 @@ function renderTimer(): string {
   if (!ends || state.room?.phase !== "secret_answer") return "";
   return `
     <div class="timer-wrap" id="timer-wrap">
+      <div class="timer-head"><strong>⏱ Tiempo para responder</strong><span class="timer-label" id="timer-label">--</span></div>
       <div class="timer-bar"><div class="timer-fill" id="timer-fill"></div></div>
-      <div class="timer-label" id="timer-label">Tiempo restante</div>
     </div>
   `;
 }
@@ -337,7 +337,7 @@ function renderLobby(
 ): string {
   const host = player?.isHost;
   return `
-    <section class="card">
+    <section class="card result-card ${s?.pinkCowMoved ? "pink-moment" : ""}">
       <h2>Lobby</h2>
       <p>${room.players.length} jugador(es) · mínimo 3</p>
       ${
@@ -404,6 +404,7 @@ function renderReveal(room: RoomPublicState): string {
       <p class="subtitle" style="text-align:center;margin-bottom:1rem">
         ${isVaqueroOrHost() ? "Toca respuestas para fusionar grupos equivalentes, luego confirma." : "El vaquero agrupa las respuestas…"}
       </p>
+      ${(room.round?.suggestedMerges?.length && isVaqueroOrHost()) ? `<div class="suggestions"><strong>💡 Sugerencias</strong>${room.round.suggestedMerges.map((s) => `<button class="suggestion" data-suggestion="${escapeHtml(JSON.stringify(s.groupIds))}">Fusionar (${s.confidence}%)</button>`).join("")}</div>` : ""}
       <div class="answer-grid" id="answer-grid">
         ${[...byGroup.entries()]
           .map(([gid, items]) => {
@@ -502,6 +503,10 @@ function wirePhaseHandlers(room: RoomPublicState): void {
       render();
     });
   });
+  document.querySelectorAll<HTMLButtonElement>(".suggestion").forEach((el) => el.addEventListener("click", () => {
+    const ids = JSON.parse(el.dataset.suggestion ?? "[]") as string[];
+    if (ids.length === 2) send("merge_groups", { sourceGroupIds: [ids[1]], targetGroupId: ids[0] });
+  }));
   document.getElementById("btn-merge")?.addEventListener("click", () => {
     const ids = [...state.mergeSelected];
     if (ids.length < 2) {

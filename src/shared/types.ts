@@ -36,6 +36,7 @@ export interface RoundPublic {
   answers: AnswerPublic[];
   mergeGroups: Record<string, string[]>;
   lastScoringSummary: ScoringResult | null;
+  suggestedMerges: Array<{ groupIds: string[]; confidence: number; reason: string }>;
 }
 
 export interface ScoringResult {

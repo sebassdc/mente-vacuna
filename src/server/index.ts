@@ -14,6 +14,7 @@ const isProd = process.env.NODE_ENV === "production";
 
 const rooms = new Map<string, GameRoom>();
 const socketPlayer = new WeakMap<WebSocket, { roomCode: string; playerId: string }>();
+const playerSocket = new Map<string, WebSocket>();
 
 function getOrCreateRoom(code?: string): GameRoom {
   if (code && rooms.has(code)) return rooms.get(code)!;
@@ -97,7 +98,10 @@ wss.on("connection", (ws) => {
     if (meta) {
       const room = rooms.get(meta.roomCode);
       if (room) {
-        room.setDisconnected(meta.playerId);
+        if (playerSocket.get(meta.playerId) === ws) {
+          room.setDisconnected(meta.playerId);
+          playerSocket.delete(meta.playerId);
+        }
         broadcast(room);
       }
     }
@@ -120,6 +124,7 @@ function handleMessage(
     const room = getOrCreateRoom();
     const player = room.addPlayer(name, true);
     socketPlayer.set(ws, { roomCode: room.code, playerId: player.id });
+    playerSocket.set(player.id, ws);
     send(ws, "joined", {
       code: room.code,
       playerId: player.id,
@@ -142,6 +147,7 @@ function handleMessage(
     if (!name) return send(ws, "error", { message: "Escribe tu nombre" });
     const player = room.addPlayer(name, false);
     socketPlayer.set(ws, { roomCode: code, playerId: player.id });
+    playerSocket.set(player.id, ws);
     send(ws, "joined", {
       code: room.code,
       playerId: player.id,
@@ -161,7 +167,10 @@ function handleMessage(
     if (!room) return send(ws, "error", { message: "Sala no encontrada" });
     const player = room.reconnect(token);
     if (!player) return send(ws, "error", { message: "Sesión no encontrada" });
+    const previous = playerSocket.get(player.id);
+    if (previous && previous !== ws) previous.close(4001, "Sesión reconectada");
     socketPlayer.set(ws, { roomCode: code, playerId: player.id });
+    playerSocket.set(player.id, ws);
     send(ws, "joined", {
       code: room.code,
       playerId: player.id,
@@ -226,6 +235,13 @@ function handleMessage(
       const sources = (payload.sourceGroupIds as string[]) ?? [];
       const target = String(payload.targetGroupId ?? "");
       room.mergeAnswerGroups(sources, target);
+      broadcast(room);
+      break;
+    }
+    case "split_group": {
+      const vaquero = room.getVaquero();
+      if (vaquero?.id !== me.id && !me.isHost) break;
+      room.splitAnswerGroup(String(payload.groupId ?? ""), Array.isArray(payload.playerIds) ? payload.playerIds.map(String) : []);
       broadcast(room);
       break;
     }

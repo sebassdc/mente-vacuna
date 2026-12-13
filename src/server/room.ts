@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { autoGroupKey } from "../shared/normalize.js";
+import { autoGroupKey, similarityScore } from "../shared/normalize.js";
 import { computeRoundScoring } from "../shared/scoring.js";
 import { SPANISH_QUESTIONS, shuffleDeck } from "../shared/questions.js";
 import {
@@ -205,6 +205,29 @@ export class GameRoom {
     return true;
   }
 
+  splitAnswerGroup(groupId: string, playerIds: string[]): boolean {
+    if (this.phase !== "reveal_grouping") return false;
+    const group = this.mergeGroups.get(groupId);
+    if (!group || playerIds.length === 0 || playerIds.length >= group.size || playerIds.some((id) => !group.has(id))) return false;
+    const nextId = uuidv4().slice(0, 8);
+    playerIds.forEach((id) => group.delete(id));
+    this.mergeGroups.set(nextId, new Set(playerIds));
+    playerIds.forEach((id) => this.playerGroup.set(id, nextId));
+    return true;
+  }
+
+  getSuggestedMerges(): Array<{ groupIds: string[]; confidence: number; reason: string }> {
+    const entries = [...this.mergeGroups.entries()];
+    const suggestions: Array<{ groupIds: string[]; confidence: number; reason: string }> = [];
+    for (let i = 0; i < entries.length; i++) for (let j = i + 1; j < entries.length; j++) {
+      const a = [...entries[i]![1]].map((id) => this.players.get(id)?.answerText ?? "").join(" ");
+      const b = [...entries[j]![1]].map((id) => this.players.get(id)?.answerText ?? "").join(" ");
+      const confidence = similarityScore(a, b);
+      if (confidence >= 0.5) suggestions.push({ groupIds: [entries[i]![0], entries[j]![0]], confidence: Math.round(confidence * 100), reason: "Comparten palabras clave" });
+    }
+    return suggestions.sort((a, b) => b.confidence - a.confidence).slice(0, 6);
+  }
+
   confirmScores(): boolean {
     if (this.phase !== "reveal_grouping") return false;
     const groups = [...this.mergeGroups.entries()].map(([groupId, set]) => ({
@@ -300,6 +323,7 @@ export class GameRoom {
           [...this.mergeGroups.entries()].map(([k, v]) => [k, [...v]]),
         ),
         lastScoringSummary: this.lastScoring,
+        suggestedMerges: this.getSuggestedMerges(),
       };
     } else if (this.lastScoring) {
       round = {
@@ -308,6 +332,7 @@ export class GameRoom {
         answers: [],
         mergeGroups: {},
         lastScoringSummary: this.lastScoring,
+        suggestedMerges: [],
       };
     }
 

@@ -143,7 +143,12 @@ label {
 
 .timer-wrap {
   margin: 1rem 0;
+  background: #f8fbf8;
+  border-radius: 14px;
+  padding: 0.75rem;
 }
+
+.timer-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:.45rem; }
 
 .timer-bar {
   height: 12px;
@@ -221,6 +226,9 @@ label {
   border-color: var(--barn);
   background: #fff5f0;
 }
+
+.suggestions { display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; background:#fff8dc; border-radius:12px; padding:.65rem; margin-bottom:.75rem; }
+.suggestion { border:1px solid #e2b93b; background:#fff; border-radius:999px; padding:.35rem .65rem; font:inherit; cursor:pointer; }
 
 .answer-card .who {
   font-size: 0.8rem;
@@ -342,6 +350,9 @@ label {
   font-size: 4rem;
 }
 
+.pink-moment { animation: pinkPulse .7s ease both; border: 3px solid var(--pink-cow); }
+@keyframes pinkPulse { 0% { transform: scale(.98); box-shadow: 0 0 0 0 rgba(232,67,147,.35); } 60% { transform: scale(1.01); box-shadow: 0 0 0 14px rgba(232,67,147,0); } 100% { transform: scale(1); } }
+
 .blocked-msg {
   background: #ffeaa7;
   border-radius: 12px;
@@ -352,4 +363,14 @@ label {
 
 .hidden {
   display: none !important;
+}
+
+@media (max-width: 600px) {
+  #app { padding: .75rem .75rem 5rem; }
+  .card { border-radius: 14px; padding: 1rem; }
+  .question-big { font-size: 1.2rem; }
+  .players-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .btn { width: 100%; }
+  .row .btn { flex: 1 1 100%; }
+  .room-code { font-size: 1.35rem; }
 }
