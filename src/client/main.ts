@@ -39,6 +39,8 @@ function saveSession(code: string, token: string, name: string): void {
 
 let ws: WebSocket | null = null;
 let timerInterval: number | null = null;
+let reconnectTimer: number | null = null;
+let connectAttempt = 0;
 
 const state: AppState = {
   connected: false,
@@ -59,8 +61,15 @@ function wsUrl(): string {
 
 function connectSocket(): void {
   if (ws?.readyState === WebSocket.OPEN) return;
+  if (ws?.readyState === WebSocket.CONNECTING) return;
   ws = new WebSocket(wsUrl());
+  const socket = ws;
+  const connectionTimeout = window.setTimeout(() => {
+    if (socket.readyState === WebSocket.CONNECTING) socket.close();
+  }, 8000);
   ws.onopen = () => {
+    window.clearTimeout(connectionTimeout);
+    connectAttempt = 0;
     state.connected = true;
     const sess = loadSession();
     if (sess) {
@@ -70,9 +79,14 @@ function connectSocket(): void {
     }
   };
   ws.onclose = () => {
+    window.clearTimeout(connectionTimeout);
     state.connected = false;
-    setTimeout(connectSocket, 1500);
+    if (state.screen === "home") render();
+    const delay = Math.min(10000, 1000 * 2 ** Math.min(connectAttempt++, 4));
+    if (reconnectTimer) window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(connectSocket, delay);
   };
+  ws.onerror = () => socket.close();
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data as string) as { type: string; payload: Record<string, unknown> };
     handleServerMessage(msg);
@@ -155,20 +169,20 @@ function renderHome(): void {
         <input id="name-input" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
       </div>
       <div class="row">
-        <button class="btn btn-primary" id="btn-create">Crear sala</button>
+      <button class="btn btn-primary" id="btn-create" ${!state.connected ? "disabled" : ""}>Crear sala</button>
       </div>
       <hr style="margin:1.25rem 0;border:none;border-top:2px dashed #dfe6e9" />
       <div class="field">
         <label for="code-input">Código de sala</label>
         <input id="code-input" maxlength="6" placeholder="ABCDE" value="${escapeHtml(joinCode)}" />
       </div>
-      <button class="btn btn-secondary" id="btn-join" style="width:100%">Unirse</button>
+      <button class="btn btn-secondary" id="btn-join" style="width:100%" ${!state.connected ? "disabled" : ""}>Unirse</button>
       <p style="margin-top:1rem;font-size:0.9rem;opacity:0.8">
         <button class="btn btn-ghost" type="button" id="btn-rules" style="padding:0.4rem 0.8rem;font-size:0.85rem">¿Cómo se juega?</button>
       </p>
     </div>
     ${state.error ? `<div class="toast">${escapeHtml(state.error)}</div>` : ""}
-    ${!state.connected ? `<p class="subtitle" style="text-align:center">Conectando…</p>` : ""}
+    ${!state.connected ? `<div class="connection-status" role="status"><span class="connection-dot"></span>Sin conexión. Reintentando…</div>` : ""}
   `;
   document.getElementById("btn-create")!.onclick = () => {
     const name = (document.getElementById("name-input") as HTMLInputElement).value.trim();

@@ -256,6 +256,10 @@ label {
   animation: fadeIn 0.2s ease;
 }
 
+.connection-status { display:flex; align-items:center; justify-content:center; gap:.5rem; margin:1rem auto; color:#8a5a16; font-weight:700; }
+.connection-dot { width:.65rem; height:.65rem; border-radius:50%; background:#e17055; box-shadow:0 0 0 5px rgba(225,112,85,.16); animation:connectionPulse 1.4s infinite; }
+@keyframes connectionPulse { 50% { opacity:.35; transform:scale(.8); } }
+
 @keyframes fadeIn {
   from {
     opacity: 0;
