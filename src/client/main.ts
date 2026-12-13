@@ -202,15 +202,26 @@ function renderHome(): void {
     ${state.error ? `<div class="toast">${escapeHtml(state.error)}</div>` : ""}
     ${!state.connected ? `<div class="connection-status" role="status"><span class="connection-dot"></span>Sin conexión. Reintentando…</div>` : ""}
   `;
-  document.getElementById("btn-create")!.onclick = () => {
+  let createHandledAt = 0;
+  const createRoom = (event?: Event) => {
+    event?.preventDefault();
+    if (Date.now() - createHandledAt < 500) return;
+    createHandledAt = Date.now();
     const name = (document.getElementById("name-input") as HTMLInputElement).value.trim();
     if (!name) {
       state.error = "Escribe tu nombre";
       render();
       return;
     }
-    send("create_room", { name });
+    if (send("create_room", { name })) {
+      state.error = "Creando sala…";
+      render();
+    }
   };
+  const createButton = document.getElementById("btn-create")!;
+  createButton.addEventListener("click", createRoom);
+  createButton.addEventListener("pointerup", createRoom);
+  createButton.addEventListener("touchend", createRoom, { passive: false });
   document.getElementById("btn-join")!.onclick = () => {
     const name = (document.getElementById("name-input") as HTMLInputElement).value.trim();
     const code = (document.getElementById("code-input") as HTMLInputElement).value.trim();
