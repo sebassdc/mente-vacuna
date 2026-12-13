@@ -384,7 +384,7 @@ function renderLobby(
 ): string {
   const host = player?.isHost;
   return `
-    <section class="card result-card ${s?.pinkCowMoved ? "pink-moment" : ""}">
+    <section class="card">
       <h2>Lobby</h2>
       <p>${room.players.length} jugador(es) · mínimo 3</p>
       ${
@@ -496,7 +496,7 @@ function renderRoundResult(room: RoomPublicState): string {
       : "";
 
   return `
-    <section class="card">
+    <section class="card result-card ${s?.pinkCowMoved ? "pink-moment" : ""}">
       <h2>Resultado</h2>
       <p>${escapeHtml(text)}</p>
       ${blockedHtml}
