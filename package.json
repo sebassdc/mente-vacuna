@@ -9,7 +9,7 @@
     "start": "NODE_ENV=production node dist/server/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "npm run build && node scripts/e2e-smoke.mjs",
+    "test:e2e": "npm run build && node scripts/e2e-smoke.mjs && node scripts/e2e-sessions.mjs",
     "test:browser": "npm run build && node scripts/e2e-browser.mjs"
   },
   "engines": {

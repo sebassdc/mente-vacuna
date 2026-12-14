@@ -18,45 +18,57 @@ const rooms = new Map<string, GameRoom>();
 const socketPlayer = new WeakMap<WebSocket, { roomCode: string; playerId: string }>();
 const playerSocket = new Map<string, WebSocket>();
 
-function getOrCreateRoom(code?: string): GameRoom {
-  if (code && rooms.has(code)) return rooms.get(code)!;
-  let newCode = generateRoomCode();
-  while (rooms.has(newCode)) newCode = generateRoomCode();
-  const room = new GameRoom(newCode, ai, broadcast);
-  rooms.set(newCode, room);
+function createRoom(): GameRoom {
+  let code = generateRoomCode();
+  while (rooms.has(code)) code = generateRoomCode();
+  const room = new GameRoom(code, ai, broadcast);
+  rooms.set(code, room);
   return room;
 }
 
+function detach(id: string, message?: string): void {
+  const ws = playerSocket.get(id);
+  if (!ws) return;
+  playerSocket.delete(id);
+  socketPlayer.delete(ws);
+  send(ws, "left_room", { message });
+}
+
+function closeRoom(room: GameRoom): void {
+  rooms.delete(room.code);
+  for (const id of room.players.keys()) detach(id, "El anfitrión cerró la sala.");
+  room.dispose();
+}
+
 function broadcast(room: GameRoom): void {
-  for (const [ws, meta] of allSocketsInRoom(room.code)) {
-    const personalized = JSON.stringify({
-      type: "state",
-      payload: {
-        public: room.toPublic(meta.playerId),
-        private: {
-          playerId: meta.playerId,
-          token: room.players.get(meta.playerId)?.token,
-          notes: room.getPrivateNotes(meta.playerId),
-          myAnswer:
-            room.phase === "secret_answer"
-              ? room.players.get(meta.playerId)?.answerText
-              : undefined,
-        },
+  if (rooms.get(room.code) !== room) return;
+  if (!room.humanCount) return closeRoom(room);
+  const publicState = room.toPublic();
+  for (const player of room.players.values()) {
+    const ws = playerSocket.get(player.id);
+    if (!ws) continue;
+    send(ws, "state", {
+      public: publicState,
+      private: {
+        playerId: player.id,
+        token: player.token,
+        notes: player.notes,
+        myAnswer: room.phase === "secret_answer" ? player.answerText : undefined,
       },
     });
-    if (ws.readyState === WebSocket.OPEN) ws.send(personalized);
   }
 }
 
-function allSocketsInRoom(
-  code: string,
-): Iterable<[WebSocket, { roomCode: string; playerId: string }]> {
-  const list: [WebSocket, { roomCode: string; playerId: string }][] = [];
-  wss.clients.forEach((ws) => {
-    const meta = socketPlayer.get(ws);
-    if (meta?.roomCode === code) list.push([ws, meta]);
-  });
-  return list;
+function attach(ws: WebSocket, room: GameRoom, player: { id: string; token: string }): void {
+  const previous = playerSocket.get(player.id);
+  if (previous) {
+    socketPlayer.delete(previous);
+    previous.close(4001, "Sesión abierta en otra pestaña");
+  }
+  socketPlayer.set(ws, { roomCode: room.code, playerId: player.id });
+  playerSocket.set(player.id, ws);
+  send(ws, "joined", { code: room.code, playerId: player.id, token: player.token, joinUrl: `/join/${room.code}` });
+  broadcast(room);
 }
 
 const app = express();
@@ -83,10 +95,29 @@ app.get("*", (_req, res) => {
 });
 
 export const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+
+// Detecta también conexiones que desaparecen sin mandar un cierre de WebSocket.
+const awaitingPong = new WeakSet<WebSocket>();
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (awaitingPong.has(ws)) ws.terminate();
+    else if (ws.readyState === WebSocket.OPEN) {
+      awaitingPong.add(ws);
+      ws.ping();
+    }
+  }
+}, 15_000).unref();
+server.on("close", () => {
+  clearInterval(heartbeat);
+  for (const room of rooms.values()) closeRoom(room);
+});
 
 wss.on("connection", (ws) => {
+  ws.on("pong", () => awaitingPong.delete(ws));
+  ws.on("error", () => ws.terminate());
   ws.on("message", (raw) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
     try {
       const msg = JSON.parse(String(raw)) as { type: string; payload?: Record<string, unknown> };
       handleMessage(ws, msg);
@@ -97,15 +128,13 @@ wss.on("connection", (ws) => {
 
   ws.on("close", () => {
     const meta = socketPlayer.get(ws);
-    if (meta) {
-      const room = rooms.get(meta.roomCode);
-      if (room) {
-        if (playerSocket.get(meta.playerId) === ws) {
-          room.setDisconnected(meta.playerId);
-          playerSocket.delete(meta.playerId);
-        }
-        broadcast(room);
-      }
+    if (!meta || playerSocket.get(meta.playerId) !== ws) return;
+    playerSocket.delete(meta.playerId);
+    socketPlayer.delete(ws);
+    const room = rooms.get(meta.roomCode);
+    if (room) {
+      room.setDisconnected(meta.playerId);
+      broadcast(room);
     }
   });
 });
@@ -120,94 +149,51 @@ function handleMessage(
 ): void {
   const { type, payload = {} } = msg;
 
-  if (type === "create_room") {
-    const name = String(payload.name ?? "").trim().slice(0, 24);
-    if (!name) return send(ws, "error", { message: "Escribe tu nombre" });
-    const room = getOrCreateRoom();
-    const player = room.addPlayer(name, true);
-    socketPlayer.set(ws, { roomCode: room.code, playerId: player.id });
-    playerSocket.set(player.id, ws);
-    send(ws, "joined", {
-      code: room.code,
-      playerId: player.id,
-      token: player.token,
-      joinUrl: `/join/${room.code}`,
-    });
-    send(ws, "state", { public: room.toPublic(player.id), private: { playerId: player.id, token: player.token, notes: room.getPrivateNotes(player.id) } });
-    broadcast(room);
-    return;
-  }
-
-  if (type === "join_room") {
-    const code = String(payload.code ?? "")
-      .trim()
-      .toUpperCase();
-    const name = String(payload.name ?? "").trim().slice(0, 24);
-    const room = rooms.get(code);
-    if (!room) return send(ws, "error", { message: "Sala no encontrada" });
-    if (room.players.size >= 20)
-      return send(ws, "error", { message: "La sala está llena (máx. 20)" });
-    if (!name) return send(ws, "error", { message: "Escribe tu nombre" });
-    const player = room.addPlayer(name, false);
-    socketPlayer.set(ws, { roomCode: code, playerId: player.id });
-    playerSocket.set(player.id, ws);
-    send(ws, "joined", {
-      code: room.code,
-      playerId: player.id,
-      token: player.token,
-      joinUrl: `/join/${room.code}`,
-    });
-    send(ws, "state", { public: room.toPublic(player.id), private: { playerId: player.id, token: player.token, notes: room.getPrivateNotes(player.id) } });
-    broadcast(room);
-    return;
-  }
-
-  if (type === "reconnect") {
-    const code = String(payload.code ?? "")
-      .trim()
-      .toUpperCase();
-    const token = String(payload.token ?? "");
-    const room = rooms.get(code);
-    if (!room) return send(ws, "error", { message: "Sala no encontrada" });
-    const player = room.reconnect(token);
-    if (!player) return send(ws, "error", { message: "Sesión no encontrada" });
-    const previous = playerSocket.get(player.id);
-    if (previous && previous !== ws) previous.close(4001, "Sesión reconectada");
-    socketPlayer.set(ws, { roomCode: code, playerId: player.id });
-    playerSocket.set(player.id, ws);
-    send(ws, "joined", {
-      code: room.code,
-      playerId: player.id,
-      token: player.token,
-      joinUrl: `/join/${room.code}`,
-    });
-    send(ws, "state", {
-      public: room.toPublic(player.id),
-      private: {
-        playerId: player.id,
-        token: player.token,
-        notes: room.getPrivateNotes(player.id),
-      },
-    });
-    broadcast(room);
-    return;
-  }
-
   const meta = socketPlayer.get(ws);
-  if (!meta) return send(ws, "error", { message: "No estás en una sala" });
-  const room = rooms.get(meta.roomCode);
-  if (!room) return;
-  const me = room.players.get(meta.playerId);
-  if (!me) return;
+  if (!meta) {
+    const code = String(payload.code ?? "").trim().toUpperCase();
+    const name = String(payload.name ?? "").trim().slice(0, 24);
+    if (type === "create_room" || type === "join_room") {
+      if (!name) return send(ws, "error", { message: "Escribe tu nombre" });
+      const room = type === "create_room" ? createRoom() : rooms.get(code);
+      if (!room) return send(ws, "error", { message: "Sala no encontrada" });
+      if (room.players.size >= 20) return send(ws, "error", { message: "La sala está llena (máx. 20)" });
+      if (room.phase !== "lobby" && !room.paused)
+        return send(ws, "error", { message: "Hay una ronda en curso. Únete en la sala de espera." });
+      return attach(ws, room, room.addPlayer(name, type === "create_room"));
+    }
+    if (type === "reconnect") {
+      const room = rooms.get(code);
+      const player = room?.reconnect(String(payload.token ?? ""));
+      if (!room || !player) return send(ws, "left_room", { message: "Tu sesión terminó. Puedes volver a unirte." });
+      return attach(ws, room, player);
+    }
+    return send(ws, "error", { message: "No estás en una sala" });
+  }
 
+  const room = rooms.get(meta.roomCode);
+  const me = room?.players.get(meta.playerId);
+  if (!room || !me || playerSocket.get(me.id) !== ws) return;
   switch (type) {
-    case "leave_room": {
-      if (room.removePlayer(me.id)) {
-        playerSocket.delete(me.id);
-        socketPlayer.delete(ws);
-        send(ws, "left_room", {});
+    case "leave_room":
+    case "kick_player": {
+      const kick = type === "kick_player";
+      const id = kick ? String(payload.playerId) : me.id;
+      if (kick && (!me.isHost || id === me.id)) break;
+      if (room.removePlayer(id)) {
+        detach(id, kick ? "El anfitrión te retiró de la sala." : undefined);
         broadcast(room);
       }
+      break;
+    }
+    case "close_room": {
+      if (me.isHost) closeRoom(room);
+      break;
+    }
+    case "restart_game": {
+      if (!me.isHost) break;
+      room.restart();
+      broadcast(room);
       break;
     }
     case "update_settings": {
@@ -225,8 +211,9 @@ function handleMessage(
       break;
     }
     case "add_bots": {
-      if (!me.isHost || room.phase !== "lobby") break;
-      while (room.players.size < 4 && room.players.size < 20) room.addBot();
+      if (!me.isHost || (room.phase !== "lobby" && !room.paused)) break;
+      while (room.onlineCount < 4 && room.players.size < 20 &&
+             (room.phase === "lobby" || room.paused)) room.addBot();
       broadcast(room);
       break;
     }

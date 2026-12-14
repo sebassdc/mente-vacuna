@@ -13,6 +13,8 @@ import {
   type ScoringResult,
 } from "../shared/types.js";
 
+export const RECONNECT_MS = 90_000;
+
 interface PlayerInternal {
   id: string;
   token: string;
@@ -49,6 +51,12 @@ export class GameRoom {
   lastScoring: ScoringResult | null = null;
   private phaseTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private readonly reservations = new Map<string, ReturnType<typeof setTimeout>>();
+  private remainingMs = 0;
+  private generation = 0;
+  private resultNames: Record<string, string> = {};
+  paused = false;
+
   constructor(
     code: string,
     private readonly ai?: GameAI,
@@ -57,7 +65,7 @@ export class GameRoom {
     this.code = code;
   }
 
-  addPlayer(name: string, isHost: boolean): PlayerInternal {
+  addPlayer(name: string, isHost: boolean, isBot = false): PlayerInternal {
     const token = uuidv4();
     const id = uuidv4();
     const player: PlayerInternal = {
@@ -67,21 +75,23 @@ export class GameRoom {
       cowCount: 0,
       hasPinkCow: false,
       isHost,
-      isBot: false,
+      isBot,
       connected: true,
       notes: "",
       answerText: null,
       submitted: false,
     };
-    if (this.players.size === 0) player.isHost = true;
+    // Nadie puede contestar una pregunta después de ver las respuestas.
+    if (this.paused && this.phase === "reveal_grouping") this.resetRound();
     this.players.set(id, player);
+    this.syncRoster();
     return player;
   }
 
   addBot(): void {
-    const n = this.players.size + 1;
-    const bot = this.addPlayer(`Bot ${n}`, false);
-    bot.isBot = true;
+    let n = this.players.size + 1;
+    while ([...this.players.values()].some(p => p.name === `Bot ${n}`)) n++;
+    this.addPlayer(`Bot ${n}`, false, true);
   }
 
   getByToken(token: string): PlayerInternal | undefined {
@@ -93,35 +103,114 @@ export class GameRoom {
 
   reconnect(token: string): PlayerInternal | undefined {
     const p = this.getByToken(token);
-    if (p) p.connected = true;
+    if (!p || p.isBot) return;
+    this.cancelReservation(p.id);
+    p.connected = true;
+    this.syncRoster();
     return p;
+  }
+
+  private cancelReservation(id: string): void {
+    clearTimeout(this.reservations.get(id));
+    this.reservations.delete(id);
   }
 
   setDisconnected(playerId: string): void {
     const p = this.players.get(playerId);
-    if (p) p.connected = false;
+    if (!p?.connected || p.isBot) return;
+    p.connected = false;
+    this.reservations.set(playerId, setTimeout(() => {
+      if (!p.connected && this.removePlayer(playerId)) this.changed(this);
+    }, RECONNECT_MS).unref());
+    this.syncRoster();
   }
 
   removePlayer(playerId: string): boolean {
-    const player = this.players.get(playerId);
-    if (!player || this.phase !== "lobby") return false;
-    const wasHost = player.isHost;
-    this.players.delete(playerId);
-    if (wasHost) {
-      const next = [...this.players.values()].find((p) => !p.isBot) ?? [...this.players.values()][0];
-      if (next) next.isHost = true;
+    if (!this.players.delete(playerId)) return false;
+    this.cancelReservation(playerId);
+    const groupId = this.playerGroup.get(playerId);
+    if (groupId) {
+      this.playerGroup.delete(playerId);
+      const group = this.mergeGroups.get(groupId);
+      group?.delete(playerId);
+      if (!group?.size) this.mergeGroups.delete(groupId);
+      this.suggestions = this.suggestions.filter(s => !s.groupIds.includes(groupId));
     }
-    if (this.players.size > 0) this.vaqueroIndex %= this.players.size;
+    this.syncRoster();
     return true;
+  }
+
+  get humanCount(): number {
+    return [...this.players.values()].filter(p => !p.isBot).length;
+  }
+
+  get onlineCount(): number {
+    return [...this.players.values()].filter(p => p.connected).length;
+  }
+
+  private syncRoster(): void {
+    const humans = [...this.players.values()].filter(p => !p.isBot);
+    const host = humans.find(p => p.isHost && p.connected) ?? humans.find(p => p.connected)
+      ?? humans.find(p => p.isHost) ?? humans[0];
+    for (const p of this.players.values()) p.isHost = p === host;
+    this.vaqueroIndex %= Math.max(1, this.players.size);
+    if (this.phase !== "secret_answer" && this.phase !== "reveal_grouping") return;
+    const pause = !host?.connected || this.onlineCount < 3;
+    if (pause && !this.paused) {
+      this.remainingMs = Math.max(0, (this.phaseEndsAt ?? 0) - Date.now());
+      this.phaseEndsAt = null;
+      this.schedulePhaseEnd();
+    } else if (!pause && this.paused && this.phase === "secret_answer") {
+      this.phaseEndsAt = Date.now() + this.remainingMs;
+      this.schedulePhaseEnd();
+    }
+    this.paused = pause;
+    this.revealIfReady();
+  }
+
+  private resetRound(): void {
+    this.generation++;
+    this.generating = false;
+    this.paused = false;
+    this.phase = "lobby";
+    this.phaseEndsAt = null;
+    this.schedulePhaseEnd();
+    this.roundQuestion = "";
+    this.questionError = null;
+    this.lastScoring = null;
+    this.resultNames = {};
+    this.mergeGroups.clear();
+    this.playerGroup.clear();
+    this.suggestions = [];
+    this.synonymStatus = "idle";
+    for (const p of this.players.values()) {
+      p.answerText = null;
+      p.submitted = false;
+    }
+  }
+
+  restart(): void {
+    this.resetRound();
+    this.vaqueroIndex = 0;
+    for (const p of this.players.values()) {
+      p.cowCount = 0;
+      p.hasPinkCow = false;
+    }
+  }
+
+  dispose(): void {
+    this.resetRound();
+    for (const id of this.reservations.keys()) this.cancelReservation(id);
+    this.players.clear();
   }
 
   canStart(): boolean {
     return this.phase === "lobby" && !this.generating &&
-      [...this.players.values()].filter(p => p.connected).length >= 3;
+      this.onlineCount >= 3 && [...this.players.values()].some(p => p.connected && !p.isBot);
   }
 
   getVaquero(): PlayerInternal | undefined {
-    const list = [...this.players.values()].filter((p) => p.connected || p.isBot);
+    const list = [...this.players.values()].filter((p) => p.connected && !p.isBot);
     if (!list.length) return undefined;
     return list[this.vaqueroIndex % list.length];
   }
@@ -143,13 +232,17 @@ export class GameRoom {
   }
 
   private async prepareQuestions(ai: GameAI): Promise<void> {
+    const generation = ++this.generation;
     try {
-      this.deck.addBatch(await ai.questions(this.deck.recent));
+      const questions = await ai.questions(this.deck.recent);
+      if (generation !== this.generation) return;
+      this.deck.addBatch(questions);
     } catch {
       // No retries or provider errors in the public room.
     }
+    if (generation !== this.generation) return;
     this.generating = false;
-    if (this.canStart() && [...this.players.values()].some(p => !p.isBot && p.connected)) {
+    if (this.canStart()) {
       this.usedFallback = !this.deck.hasGenerated;
       this.beginAnswering();
     }
@@ -182,6 +275,7 @@ export class GameRoom {
 
   private schedulePhaseEnd(): void {
     if (this.phaseTimer) clearTimeout(this.phaseTimer);
+    this.phaseTimer = null;
     if (this.phase === "secret_answer" && this.phaseEndsAt) {
       const ms = Math.max(0, this.phaseEndsAt - Date.now());
       this.phaseTimer = setTimeout(() => {
@@ -192,20 +286,22 @@ export class GameRoom {
   }
 
   submitAnswer(playerId: string, text: string): void {
-    if (this.phase !== "secret_answer") return;
+    if (this.paused || this.phase !== "secret_answer") return;
     const p = this.players.get(playerId);
-    if (!p || p.submitted || !text.trim()) return;
+    if (!p?.connected || p.submitted || !text.trim()) return;
     if (this.phaseEndsAt !== null && Date.now() >= this.phaseEndsAt) {
       this.onSecretPhaseEnd();
       return;
     }
     p.answerText = text.trim().slice(0, 120);
     p.submitted = true;
-    if ([...this.players.values()].every((pl) => pl.submitted || pl.isBot)) {
-      this.fillBotAnswers();
-      if ([...this.players.values()].every((pl) => pl.submitted)) {
-        this.onSecretPhaseEnd();
-      }
+    this.revealIfReady();
+  }
+
+  private revealIfReady(): void {
+    if (this.paused || this.phase !== "secret_answer") return;
+    if ([...this.players.values()].every(p => p.isBot || !p.connected || p.submitted)) {
+      this.onSecretPhaseEnd();
     }
   }
 
@@ -220,10 +316,11 @@ export class GameRoom {
   }
 
   onSecretPhaseEnd(): void {
-    if (this.phase !== "secret_answer") return;
+    if (this.paused || this.phase !== "secret_answer") return;
     if (this.phaseTimer) clearTimeout(this.phaseTimer);
     this.fillBotAnswers();
     for (const p of this.players.values()) {
+      if (!p.connected && !p.submitted) continue;
       if (!p.submitted) {
         p.answerText = p.answerText ?? "";
         p.submitted = true;
@@ -240,6 +337,8 @@ export class GameRoom {
     this.playerGroup.clear();
     const byKey = new Map<string, string[]>();
     for (const p of this.players.values()) {
+      // La reserva conserva el asiento sin inventar una respuesta para quien perdió la conexión.
+      if (!p.submitted) continue;
       const text = p.answerText ?? "";
       const key = autoGroupKey(text) || `empty-${p.id}`;
       if (!byKey.has(key)) byKey.set(key, []);
@@ -253,7 +352,7 @@ export class GameRoom {
   }
 
   mergeAnswerGroups(sourceGroupIds: string[], targetGroupId: string): boolean {
-    if (this.phase !== "reveal_grouping") return false;
+    if (this.paused || this.phase !== "reveal_grouping") return false;
     const target = this.mergeGroups.get(targetGroupId);
     if (!target || !sourceGroupIds.length || new Set(sourceGroupIds).size !== sourceGroupIds.length || sourceGroupIds.some(id =>
       id === targetGroupId || !this.mergeGroups.has(id))) return false;
@@ -270,7 +369,7 @@ export class GameRoom {
   }
 
   splitAnswerGroup(groupId: string, playerIds: string[]): boolean {
-    if (this.phase !== "reveal_grouping") return false;
+    if (this.paused || this.phase !== "reveal_grouping") return false;
     const group = this.mergeGroups.get(groupId);
     if (!group || playerIds.length === 0 || playerIds.length >= group.size || playerIds.some((id) => !group.has(id))) return false;
     if (new Set(playerIds).size !== playerIds.length) return false;
@@ -319,19 +418,19 @@ export class GameRoom {
   }
 
   dismissSuggestion(a: string, b: string): void {
-    if (this.phase !== "reveal_grouping") return;
+    if (this.paused || this.phase !== "reveal_grouping") return;
     const suggestion = this.suggestions.find(s => s.groupIds[0] === a && s.groupIds[1] === b);
     if (suggestion) suggestion.dismissed = true;
   }
 
   getSuggestedMerges(): MergeSuggestion[] {
-    if (this.phase !== "reveal_grouping") return [];
+    if (this.paused || this.phase !== "reveal_grouping") return [];
     return this.suggestions.filter(s => !s.dismissed &&
       s.groupIds.every(id => this.mergeGroups.has(id))).slice(0, 6);
   }
 
   confirmScores(): boolean {
-    if (this.phase !== "reveal_grouping") return false;
+    if (this.paused || this.phase !== "reveal_grouping") return false;
     const groups = [...this.mergeGroups.entries()].map(([groupId, set]) => ({
       groupId,
       playerIds: [...set],
@@ -354,6 +453,7 @@ export class GameRoom {
       }
     }
     this.synonymStatus = "idle";
+    this.resultNames = Object.fromEntries([...this.players.values()].map(p => [p.id, p.name]));
     this.lastScoring = result;
     this.phase = "round_result";
     if (result.winners.length > 0) {
@@ -364,25 +464,13 @@ export class GameRoom {
 
   nextRound(): void {
     if (this.phase !== "round_result") return;
-    const list = [...this.players.values()];
-    this.vaqueroIndex = (this.vaqueroIndex + 1) % Math.max(1, list.length);
-    this.phase = "lobby";
-    this.roundQuestion = "";
-    this.lastScoring = null;
+    const humans = [...this.players.values()].filter(p => p.connected && !p.isBot);
+    this.vaqueroIndex = (this.vaqueroIndex + 1) % Math.max(1, humans.length);
+    this.resetRound();
   }
 
   playAgain(): void {
-    if (this.phase !== "game_over") return;
-    for (const p of this.players.values()) {
-      p.cowCount = 0;
-      p.hasPinkCow = false;
-      p.answerText = null;
-      p.submitted = false;
-    }
-    this.vaqueroIndex = 0;
-    this.phase = "lobby";
-    this.lastScoring = null;
-    this.roundQuestion = "";
+    if (this.phase === "game_over") this.restart();
   }
 
   toPublic(forPlayerId?: string): RoomPublicState {
@@ -425,6 +513,7 @@ export class GameRoom {
         mergeGroups: Object.fromEntries(
           [...this.mergeGroups.entries()].map(([k, v]) => [k, [...v]]),
         ),
+        resultNames: this.resultNames,
         lastScoringSummary: this.lastScoring,
         suggestedMerges: this.getSuggestedMerges(),
         synonymStatus: this.synonymStatus,
@@ -435,6 +524,7 @@ export class GameRoom {
     return {
       code: this.code,
       phase: this.phase,
+      paused: this.paused,
       settings: this.settings,
       players,
       round,

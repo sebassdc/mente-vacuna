@@ -30,6 +30,16 @@ npm start
 4. Cada ronda: el **Vaquero** saca pregunta → respuestas secretas con temporizador → revelación y fusión de grupos → puntuación.
 5. **Mis notas** se guarda en el navegador y en la memoria del servidor para tu sesión. Solo tú recibes el texto.
 
+## Salir, recuperar el puesto y administrar la sala
+
+- **Salir** está disponible durante toda la partida. Al confirmar, vuelves al inicio y se borra la sesión de esa pestaña. Los puntos ya confirmados de los demás se conservan. Si sales antes de puntuar, se quita tu respuesta.
+- **Forzar salida** permite volver al inicio sin conexión. Si el aviso de salida no llega al servidor, el puesto se libera al vencer la reserva.
+- La sala reserva el puesto durante 90 segundos desde que detecta la desconexión. Puedes recargar la misma pestaña para volver. Una pestaña nueva tiene su propia sesión. Si duplicas una sesión, la última conexión toma el control.
+- Si el anfitrión sale o pierde la conexión, otra persona conectada asume el control. En **Administrar sala** puede expulsar jugadores o bots, reiniciar los marcadores sin perder el historial de preguntas ni las notas, o cerrar la sala para todos. Expulsar permite volver a entrar con el código cuando haya plaza.
+- Si quedan menos de tres participantes en línea al responder o revisar, la ronda se pausa. Al responder se conserva el tiempo restante. Pueden esperar una reconexión, invitar a alguien o completar con bots. Si entra un reemplazo después de revelar, la sala vuelve a la espera y esa ronda queda sin puntuar.
+- Con tres o más participantes en línea, se conservan las respuestas enviadas antes de perder la conexión. Un puesto reservado sin respuesta no retrasa la revelación ni cuenta como respuesta única.
+- Al salir la última persona o vencer la última reserva, la sala desaparece aunque queden bots.
+
 ## Preguntas y coincidencias
 
 La sala recuerda las preguntas jugadas, incluso si el grupo elige **Jugar de nuevo**. El historial se pierde al reiniciar el servidor o cambiar de sala. El juego bloquea repeticiones que solo cambian en mayúsculas, tildes o signos de puntuación y filtra reformulaciones parecidas por palabras en común. Una pregunta expresada de forma muy distinta puede pasar el filtro. Si se acaba el mazo, puedes escribir una pregunta nueva.
@@ -66,7 +76,7 @@ npm run test:e2e
 npm run test:browser
 ```
 
-Las pruebas de WebSocket y navegador usan puertos locales temporales. La de navegador juega tres rondas en Chromium con OpenRouter simulado. Usa `CHROMIUM_PATH` si el ejecutable está fuera de `/usr/bin/chromium` o instala Chromium con `npx playwright-core install chromium` antes de ejecutarla.
+Las pruebas de WebSocket y navegador usan puertos locales temporales. Las pruebas cubren salidas simultáneas en salas de 3, 5 y 20 personas, reservas de 90 segundos con reloj simulado, permisos y privacidad. Chromium prueba rondas con OpenRouter simulado, recargas, pestañas duplicadas y salida sin conexión. Usa `CHROMIUM_PATH` si el ejecutable está fuera de `/usr/bin/chromium` o instala Chromium con `npx playwright-core install chromium` antes de ejecutarla.
 
 ## Tecnología
 

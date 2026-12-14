@@ -443,3 +443,16 @@ label {
   .pair-actions .btn { flex: 1; }
   .room-code { font-size: 1.35rem; }
 }
+
+dialog.modal { border: none; color: var(--ink); width: min(90vw, 460px); overflow-wrap: anywhere; }
+dialog.modal::backdrop { background: rgba(24, 43, 31, .6); }
+dialog.modal .row { justify-content: flex-end; }
+.pause { background: #fff6d6; border: 2px solid #e3bc5e; }
+.pause p { margin: .5rem 0; }
+.inactive { opacity: .65; }
+.host-badge { font-weight: 800; color: #285832; display: block; }
+.manage summary { font-weight: 800; cursor: pointer; }
+.manage-player { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .6rem 0; border-bottom: 1px solid #dae7dc; }
+.manage-player .btn { color: #983d30; border-color: #e8c3b7; width: auto; }
+.manage .row { margin-top: 1rem; }
+.manage .btn-ghost:not(.kick) { color: #305f39; }

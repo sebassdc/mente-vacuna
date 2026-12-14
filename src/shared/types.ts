@@ -42,6 +42,7 @@ export interface RoundPublic {
   phaseEndsAt: number | null;
   answers: AnswerPublic[];
   mergeGroups: Record<string, string[]>;
+  resultNames: Record<string, string>;
   lastScoringSummary: ScoringResult | null;
   suggestedMerges: MergeSuggestion[];
   synonymStatus: "idle" | "loading" | "ready" | "unavailable";
@@ -61,6 +62,7 @@ export interface ScoringResult {
 export interface RoomPublicState {
   code: string;
   phase: GamePhase;
+  paused: boolean;
   settings: LobbySettings;
   players: PlayerPublic[];
   round: RoundPublic | null;

@@ -19,22 +19,35 @@ interface AppState {
 
 const STORAGE_KEY = "mente-vacuna-session";
 
-function notesStorageKey(code: string): string {
-  return `mente-vacuna-notas-${code}-${state.private?.token ?? "sesion"}`;
-}
+interface Session { code: string; token: string }
 
-function loadSession(): { code: string; token: string; name: string } | null {
+// Cada pestaña conserva su propia sesión al recargar. Migra la sesión compartida antigua una sola vez.
+function loadSession(): Session | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = sessionStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    return JSON.parse(raw);
+    const { code, token } = JSON.parse(raw);
+    if (typeof code !== "string" || typeof token !== "string") return null;
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ code, token }));
+    localStorage.removeItem(STORAGE_KEY);
+    return { code, token };
   } catch {
     return null;
   }
 }
 
-function saveSession(code: string, token: string, name: string): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ code, token, name }));
+let session = loadSession();
+
+function notesStorageKey(code: string): string {
+  return `mente-vacuna-notas-${code}-${session?.token}`;
+}
+
+function rememberSession(next: Session | null): void {
+  session = next;
+  try {
+    if (next) sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    else sessionStorage.removeItem(STORAGE_KEY);
+  } catch { /* El juego también funciona si el navegador bloquea el almacenamiento. */ }
 }
 
 let ws: WebSocket | null = null;
@@ -70,25 +83,29 @@ function connectSocket(): void {
   }, 8000);
   ws.onopen = () => {
     window.clearTimeout(connectionTimeout);
+    if (socket !== ws) return;
     connectAttempt = 0;
     state.connected = true;
-    const sess = loadSession();
-    if (sess) {
-      send("reconnect", { code: sess.code, token: sess.token });
+    if (session) {
+      send("reconnect", { code: session.code, token: session.token });
     } else {
       render();
     }
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
     window.clearTimeout(connectionTimeout);
+    if (socket !== ws) return;
     state.connected = false;
-    if (state.screen === "home") render();
+    if (event.code === 4001) {
+      returnHome("Tu partida sigue en otra pestaña.", true);
+    } else render();
     const delay = Math.min(10000, 1000 * 2 ** Math.min(connectAttempt++, 4));
     if (reconnectTimer) window.clearTimeout(reconnectTimer);
     reconnectTimer = window.setTimeout(connectSocket, delay);
   };
   ws.onerror = () => socket.close();
   ws.onmessage = (ev) => {
+    if (socket !== ws) return;
     const msg = JSON.parse(ev.data as string) as { type: string; payload: Record<string, unknown> };
     handleServerMessage(msg);
   };
@@ -104,13 +121,74 @@ function send(type: string, payload?: Record<string, unknown>): boolean {
   return false;
 }
 
+function returnHome(message: string | null = null, moved = false): void {
+  window.clearTimeout(notesDebounce);
+  if (timerInterval) window.clearInterval(timerInterval);
+  if (session && !moved) {
+    try { localStorage.removeItem(notesStorageKey(session.code)); } catch { /* Sin almacenamiento */ }
+  }
+  rememberSession(null);
+  state.customQuestion = "";
+  state.mergeSelected.clear();
+  state.room = null;
+  state.private = null;
+  state.screen = "home";
+  state.error = message;
+  document.querySelector("dialog")?.remove();
+  document.querySelector(".modal-backdrop")?.remove();
+  if (location.pathname.startsWith("/join/")) history.replaceState(null, "", "/");
+  render();
+}
+
+function leaveRoom(): void {
+  // Aislar el socket anterior evita que un estado tardío vuelva a abrir la sala.
+  const previous = ws;
+  ws = null;
+  if (reconnectTimer) window.clearTimeout(reconnectTimer);
+  state.connected = false;
+  returnHome();
+  try {
+    if (previous?.readyState === WebSocket.OPEN) previous.send(JSON.stringify({ type: "leave_room" }));
+  } finally {
+    previous?.close();
+    connectSocket();
+  }
+}
+
+function confirmAction(title: string, detail: string, label: string, action: () => void): void {
+  const dialog = document.createElement("dialog");
+  dialog.className = "modal";
+  dialog.setAttribute("aria-labelledby", "confirm-title");
+  dialog.innerHTML = `
+    <h2 id="confirm-title">${escapeHtml(title)}</h2>
+    <p>${escapeHtml(detail)}</p>
+    <div class="row">
+      <button class="btn btn-ghost" autofocus>Cancelar</button>
+      <button class="btn btn-danger" id="confirm-action">${escapeHtml(label)}</button>
+    </div>`;
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  dialog.querySelector(".btn-ghost")!.addEventListener("click", () => dialog.close());
+  dialog.querySelector("#confirm-action")!.addEventListener("click", () => {
+    dialog.close();
+    action();
+  });
+  dialog.showModal();
+}
+
+function askToLeave(force = false): void {
+  confirmAction("¿Salir de la sala?", force
+    ? "Volverás al inicio sin esperar al servidor. Tu puesto se liberará al vencer la reserva."
+    : "Volverás al inicio y perderás tu puesto en esta partida.",
+    force ? "Forzar salida" : "Salir de la sala", leaveRoom);
+}
+
 function handleServerMessage(msg: { type: string; payload: Record<string, unknown> }): void {
   if (msg.type === "error") {
     state.error = String(msg.payload.message ?? "Error");
-    if (/Sala no encontrada|Sesión no encontrada/i.test(state.error)) {
-      localStorage.removeItem(STORAGE_KEY);
-      state.private = null;
-      state.screen = "home";
+    if (session && /Sala no encontrada|Sesión no encontrada/i.test(state.error)) {
+      returnHome(state.error);
+      return;
     }
     render();
     setTimeout(() => {
@@ -122,43 +200,37 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
   if (msg.type === "joined") {
     const code = String(msg.payload.code);
     const token = String(msg.payload.token);
-    const nameInput = (document.getElementById("name-input") as HTMLInputElement | null)?.value;
-    saveSession(code, token, nameInput?.trim() || "Jugador");
+    rememberSession({ code, token });
     state.error = null;
     state.screen = "game";
     state.private = {
       playerId: String(msg.payload.playerId),
       token,
     };
-    render();
-    const savedNotes = localStorage.getItem(notesStorageKey(code));
-    if (savedNotes) send("update_notes", { notes: savedNotes });
+    try {
+      const savedNotes = localStorage.getItem(notesStorageKey(code));
+      if (savedNotes !== null) {
+        state.private.notes = savedNotes;
+        send("update_notes", { notes: savedNotes });
+      }
+    } catch { /* Las notas también se reciben del servidor. */ }
+    return;
   }
   if (msg.type === "left_room") {
-    window.clearTimeout(notesDebounce);
-    localStorage.removeItem(STORAGE_KEY);
-    state.customQuestion = "";
-    state.room = null;
-    state.private = null;
-    state.screen = "home";
-    render();
+    returnHome(msg.payload.message ? String(msg.payload.message) : null);
     return;
   }
   if (msg.type === "state") {
     const incoming = msg.payload.public as RoomPublicState;
+    const priv = msg.payload.private as PrivateState | undefined;
+    if (!session || incoming.code !== session.code || priv?.token !== session.token) return;
     if (incoming.phase !== "lobby") state.customQuestion = "";
     for (const id of state.mergeSelected) {
       if (incoming.phase !== "reveal_grouping" || !incoming.round?.mergeGroups[id]) state.mergeSelected.delete(id);
     }
     state.room = incoming;
-    const priv = msg.payload.private as PrivateState | undefined;
-    if (priv) {
-      const localNotes = document.querySelector<HTMLTextAreaElement>("#notes-area")?.value;
-      state.private = { ...state.private!, ...priv, notes: localNotes ?? priv.notes };
-      if (localNotes === undefined && priv.notes && state.room) {
-        localStorage.setItem(notesStorageKey(state.room.code), priv.notes);
-      }
-    }
+    const localNotes = document.querySelector<HTMLTextAreaElement>("#notes-area")?.value;
+    state.private = { ...priv, notes: localNotes ?? state.private?.notes ?? priv.notes };
     render();
   }
 }
@@ -182,7 +254,17 @@ function escapeHtml(s: string): string {
 }
 
 function renderHome(): void {
-  const joinCode = location.pathname.match(/\/join\/([A-Za-z0-9]+)/)?.[1]?.toUpperCase() ?? "";
+  if (session) {
+    app.innerHTML = `<section class="card">
+      <h2>Volviendo a la sala ${escapeHtml(session.code)}…</h2>
+      <p>Si perdiste la conexión, tu puesto se reserva durante 90 segundos.</p>
+      <button class="btn btn-danger" id="force-leave">Forzar salida</button>
+    </section>`;
+    document.getElementById("force-leave")!.onclick = () => askToLeave(true);
+    return;
+  }
+  const name = document.querySelector<HTMLInputElement>("#name-input")?.value ?? "";
+  const joinCode = document.querySelector<HTMLInputElement>("#code-input")?.value ?? location.pathname.match(/\/join\/([A-Za-z0-9]+)/)?.[1]?.toUpperCase() ?? "";
   app.innerHTML = `
     <div class="logo-row">
       <span class="logo">🐄</span>
@@ -194,7 +276,7 @@ function renderHome(): void {
     <div class="card">
       <div class="field">
         <label for="name-input">Tu nombre</label>
-        <input id="name-input" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
+        <input id="name-input" value="${escapeHtml(name)}" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
       </div>
       <div class="row">
       <button type="button" class="btn btn-primary" id="btn-create" ${!state.connected ? "disabled" : ""}>Crear sala</button>
@@ -282,6 +364,7 @@ function renderTimer(): string {
 
 function startTimerTick(): void {
   if (timerInterval) window.clearInterval(timerInterval);
+  if (!state.room?.round?.phaseEndsAt) return;
   timerInterval = window.setInterval(() => {
     const ends = state.room?.round?.phaseEndsAt;
     const total = (state.room?.settings.roundTimeSeconds ?? 60) * 1000;
@@ -334,7 +417,19 @@ function renderGame(): void {
       <button type="button" class="btn btn-ghost" id="btn-rules-game" style="padding:0.4rem">?</button>
       <button type="button" class="btn btn-danger" id="btn-leave" style="padding:0.4rem 0.7rem">Salir</button>
     </header>
-    ${phaseBlock}
+    ${!state.connected ? `<div class="card pause" role="status">
+      <strong>Sin conexión. Intentando volver…</strong>
+      <p>Reservamos tu puesto durante 90 segundos.</p>
+      <button class="btn btn-danger" id="force-leave">Forzar salida</button>
+    </div>` : ""}
+    ${room.paused ? `<section class="card pause" role="status">
+      <h2>Partida en pausa</h2>
+      <p>Necesitamos tres jugadores en línea. Comparte el enlace o espera a que vuelvan.</p>
+      <p>${room.phase === "secret_answer" ? "Guardamos las respuestas y el tiempo restante."
+        : "Si entra alguien nuevo, descartaremos esta ronda sin puntuar porque las respuestas ya son públicas."}</p>
+      ${player?.isHost && room.players.length < 20 ? '<button class="btn btn-primary" id="btn-bots">Completar con bots</button>' : ""}
+    </section>` : ""}
+    <div ${room.paused || !state.connected ? 'inert class="inactive"' : ""}>${phaseBlock}</div>
     <section class="card">
       <h3>Marcador</h3>
       <div class="players-grid">
@@ -343,6 +438,8 @@ function renderGame(): void {
             (p) => `
           <div class="player-chip ${p.isVaquero ? "vaquero" : ""} ${!p.connected ? "disconnected" : ""}">
             <div>${escapeHtml(p.name)}${p.id === state.private?.playerId ? " <span class=you-badge>Tú</span>" : ""}${p.isVaquero ? " 🤠" : ""}</div>
+            ${p.isHost ? '<small class="host-badge">Anfitrión</small>' : ""}
+            ${!p.connected ? "<small>Sin conexión · puesto reservado</small>" : ""}
             <div class="cows">🐮 ${p.cowCount}${p.hasPinkCow ? '<span class="pink-badge">Vaca Rosa</span>' : ""}</div>
             ${room.phase === "secret_answer" ? `<small>${p.hasSubmitted ? "✓ Listo" : "…"}</small>` : ""}
           </div>`,
@@ -350,6 +447,18 @@ function renderGame(): void {
           .join("")}
       </div>
     </section>
+    ${player?.isHost ? `<details class="card manage" ${document.querySelector(".manage[open]") ? "open" : ""}>
+      <summary>Administrar sala</summary>
+      ${room.players.filter(p => p.id !== player.id).map(p => `
+        <div class="manage-player">
+          <strong>${escapeHtml(p.name)}</strong>
+          <button class="btn btn-ghost kick" data-id="${p.id}">Expulsar</button>
+        </div>`).join("")}
+      <div class="row">
+        <button class="btn btn-ghost" id="restart-game">Reiniciar partida</button>
+        <button class="btn btn-danger" id="close-room">Cerrar sala para todos</button>
+      </div>
+    </details>` : ""}
     ${state.error ? `<div class="toast">${escapeHtml(state.error)}</div>` : ""}
     <button type="button" class="notes-fab" id="notes-fab">📝 Mis notas</button>
     <aside class="notes-drawer ${notesOpen ? "open" : ""}" id="notes-drawer">
@@ -358,7 +467,7 @@ function renderGame(): void {
         <button type="button" class="btn btn-ghost" id="notes-close" style="padding:0.3rem 0.6rem">✕</button>
       </div>
       <p class="subtitle" style="font-size:0.8rem">Solo tú ves esto. Se guarda en este dispositivo.</p>
-      <textarea id="notes-area" placeholder="Apuntes sobre la manada…">${escapeHtml(state.private?.notes ?? localStorage.getItem(notesStorageKey(room.code)) ?? "")}</textarea>
+      <textarea maxlength="8000" id="notes-area" placeholder="Apuntes sobre la manada…">${escapeHtml(state.private?.notes ?? "")}</textarea>
     </aside>
   `;
 
@@ -367,9 +476,21 @@ function renderGame(): void {
     document.getElementById("copy-link")!.textContent = "Enlace copiado";
   };
   document.getElementById("btn-rules-game")!.onclick = () => showRulesModal();
-  document.getElementById("btn-leave")!.onclick = () => {
-    if (window.confirm("¿Salir de esta sala? Podrás crear o unirte a otra después.")) send("leave_room");
-  };
+  document.getElementById("btn-leave")!.onclick = () => askToLeave(!state.connected);
+  document.getElementById("force-leave")?.addEventListener("click", () => askToLeave(true));
+  document.getElementById("restart-game")?.addEventListener("click", () =>
+    confirmAction("¿Reiniciar la partida?", "Todos volverán a la sala de espera con cero vacas. Se conservarán las notas y el historial de preguntas.",
+      "Reiniciar", () => send("restart_game")));
+  document.getElementById("close-room")?.addEventListener("click", () =>
+    confirmAction("¿Cerrar la sala para todos?", "La partida terminará y nadie podrá volver con este código.",
+      "Cerrar sala", () => send("close_room")));
+  document.querySelectorAll<HTMLButtonElement>(".kick").forEach(button => {
+    const target = room.players.find(p => p.id === button.dataset.id)!;
+    button.onclick = () => confirmAction(`¿Expulsar a ${target.name}?`,
+      target.isBot ? "El bot dejará la partida y perderá sus vacas." :
+        "Perderá su puesto y sus vacas. Podrá volver a entrar con el código de la sala.",
+      "Expulsar", () => send("kick_player", { playerId: target.id }));
+  });
   document.getElementById("notes-fab")!.onclick = () => {
     document.getElementById("notes-drawer")!.classList.add("open");
   };
@@ -379,11 +500,11 @@ function renderGame(): void {
   const notesArea = document.getElementById("notes-area") as HTMLTextAreaElement;
   notesArea.oninput = () => {
     if (state.private) state.private.notes = notesArea.value;
+    const text = notesArea.value;
+    try { localStorage.setItem(notesStorageKey(room.code), text); } catch { /* Sin almacenamiento */ }
     window.clearTimeout(notesDebounce);
     notesDebounce = window.setTimeout(() => {
-      const text = notesArea.value;
-      localStorage.setItem(notesStorageKey(room.code), text);
-      send("update_notes", { notes: text });
+      if (state.connected) send("update_notes", { notes: text });
     }, 400);
   };
 
@@ -426,7 +547,7 @@ function renderLobby(
             <input type="number" id="set-target" min="4" max="20" value="${room.settings.targetCows}" ${busy ? "disabled" : ""} />
           </div>
         </div>
-        ${room.players.length < 4 ? '<button class="btn btn-ghost" id="btn-bots">Completar con bots</button>' : ""}
+        ${count < 4 && room.players.length < 20 ? '<button class="btn btn-ghost" id="btn-bots">Completar con bots</button>' : ""}
       ` : `<p>${room.settings.roundTimeSeconds} segundos por ronda · Meta de ${room.settings.targetCows} vacas</p>`}
       <div class="deck-info">
         <div class="row">
@@ -541,13 +662,13 @@ function renderRoundResult(room: RoomPublicState): string {
   else if (s?.majorityPlayerIds.length)
     text = `Cada integrante del grupo mayoritario gana una vaca (${s.majorityPlayerIds.length} jugadores).`;
   if (s?.pinkCowMoved && s.pinkCowRecipientId) {
-    const name = room.players.find((p) => p.id === s.pinkCowRecipientId)?.name ?? "?";
+    const name = room.round?.resultNames[s.pinkCowRecipientId] ?? "alguien que salió";
     text += ` La Vaca Rosa va para ${name}.`;
   }
   const blocked = s?.blockedAtTarget ?? [];
   const blockedHtml =
     blocked.length > 0
-      ? `<div class="blocked-msg">⚠️ ${escapeHtml(blocked.map((id) => room.players.find((p) => p.id === id)?.name).join(", "))} tiene la meta pero la Vaca Rosa le bloquea la victoria.</div>`
+      ? `<div class="blocked-msg">⚠️ ${escapeHtml(blocked.map((id) => room.round?.resultNames[id]).join(", "))} tiene la meta pero la Vaca Rosa le bloquea la victoria.</div>`
       : "";
 
   return `
@@ -563,14 +684,14 @@ function renderRoundResult(room: RoomPublicState): string {
 function renderGameOver(room: RoomPublicState): string {
   const s = room.round?.lastScoringSummary;
   const winners = (s?.winners ?? [])
-    .map((id) => room.players.find((p) => p.id === id)?.name)
+    .map((id) => room.round?.resultNames[id])
     .filter(Boolean);
   return `
     <section class="card celebrate">
       <div class="emoji">🎉🐄🎉</div>
       <h2>¡${winners.length ? escapeHtml(winners.join(" y ")) : "Alguien"} gana!</h2>
-      <p>Llegaste a ${room.settings.targetCows} vacas sin la Vaca Rosa.</p>
-      <button class="btn btn-secondary" id="btn-replay">Jugar de nuevo</button>
+      <p>Meta alcanzada con ${room.settings.targetCows} vacas y sin la Vaca Rosa.</p>
+      <button class="btn btn-secondary" id="btn-replay" ${!isVaqueroOrHost() ? "disabled" : ""}>Jugar de nuevo</button>
     </section>
   `;
 }
