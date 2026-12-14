@@ -9,6 +9,7 @@ export interface LobbySettings {
   roundTimeSeconds: number;
   targetCows: number;
   useSpanishDeck: boolean;
+  aiEnabled: boolean;
 }
 
 export interface PlayerPublic {
@@ -30,13 +31,21 @@ export interface AnswerPublic {
   groupId: string;
 }
 
+export interface MergeSuggestion {
+  groupIds: [string, string];
+  confidence?: number;
+  reason: string;
+}
+
 export interface RoundPublic {
   question: string;
   phaseEndsAt: number | null;
   answers: AnswerPublic[];
   mergeGroups: Record<string, string[]>;
   lastScoringSummary: ScoringResult | null;
-  suggestedMerges: Array<{ groupIds: string[]; confidence: number; reason: string }>;
+  suggestedMerges: MergeSuggestion[];
+  synonymStatus: "idle" | "loading" | "ready" | "unavailable";
+  usedFallback: boolean;
 }
 
 export interface ScoringResult {
@@ -58,6 +67,10 @@ export interface RoomPublicState {
   vaqueroIndex: number;
   customQuestionDraft: string;
   deckRemaining: number;
+  questionsAsked: number;
+  aiAvailable: boolean;
+  generating: boolean;
+  questionError: string | null;
 }
 
 export interface ClientMessage {
@@ -69,4 +82,5 @@ export const DEFAULT_SETTINGS: LobbySettings = {
   roundTimeSeconds: 60,
   targetCows: 8,
   useSpanishDeck: true,
+  aiEnabled: false,
 };

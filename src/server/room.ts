@@ -1,10 +1,12 @@
 import { v4 as uuidv4 } from "uuid";
-import { autoGroupKey, similarityScore } from "../shared/normalize.js";
+import { autoGroupKey, answerMatch } from "../shared/normalize.js";
 import { computeRoundScoring } from "../shared/scoring.js";
-import { SPANISH_QUESTIONS, shuffleDeck } from "../shared/questions.js";
+import { QuestionDeck } from "./questionDeck.js";
+import type { GameAI } from "./openrouter.js";
 import {
   DEFAULT_SETTINGS,
   type GamePhase,
+  type MergeSuggestion,
   type LobbySettings,
   type RoomPublicState,
   type RoundPublic,
@@ -30,7 +32,12 @@ export class GameRoom {
   phase: GamePhase = "lobby";
   settings: LobbySettings = { ...DEFAULT_SETTINGS };
   readonly players: Map<string, PlayerInternal> = new Map();
-  private deck: string[] = shuffleDeck(SPANISH_QUESTIONS);
+  private deck = new QuestionDeck();
+  private generating = false;
+  private questionError: string | null = null;
+  private usedFallback = false;
+  private synonymStatus: RoundPublic["synonymStatus"] = "idle";
+  private suggestions: (MergeSuggestion & { dismissed?: boolean })[] = [];
   vaqueroIndex = 0;
   roundQuestion = "";
   phaseEndsAt: number | null = null;
@@ -42,7 +49,11 @@ export class GameRoom {
   lastScoring: ScoringResult | null = null;
   private phaseTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(code: string) {
+  constructor(
+    code: string,
+    private readonly ai?: GameAI,
+    private readonly changed: (room: GameRoom) => void = () => {},
+  ) {
     this.code = code;
   }
 
@@ -105,7 +116,8 @@ export class GameRoom {
   }
 
   canStart(): boolean {
-    return this.players.size >= 3 && this.phase === "lobby";
+    return this.phase === "lobby" && !this.generating &&
+      [...this.players.values()].filter(p => p.connected).length >= 3;
   }
 
   getVaquero(): PlayerInternal | undefined {
@@ -114,16 +126,47 @@ export class GameRoom {
     return list[this.vaqueroIndex % list.length];
   }
 
-  drawQuestion(custom?: string): string {
-    if (custom?.trim()) return custom.trim();
-    if (this.deck.length === 0) this.deck = shuffleDeck(SPANISH_QUESTIONS);
-    return this.deck.pop() ?? "Algo divertido";
+  setAI(enabled: boolean): void {
+    if (this.phase === "lobby" && !this.generating) this.settings.aiEnabled = enabled && !!this.ai;
   }
 
-  startRound(customQuestion?: string): boolean {
-    const vaquero = this.getVaquero();
-    if (!vaquero) return false;
-    this.roundQuestion = this.drawQuestion(customQuestion);
+  startRound(custom?: string): boolean {
+    if (!this.canStart() || !this.getVaquero()) return false;
+    this.questionError = null;
+    this.usedFallback = false;
+    if (!custom?.trim() && this.settings.aiEnabled && this.ai && !this.deck.hasGenerated) {
+      this.generating = true;
+      void this.prepareQuestions(this.ai);
+      return true;
+    }
+    return this.beginAnswering(custom);
+  }
+
+  private async prepareQuestions(ai: GameAI): Promise<void> {
+    try {
+      this.deck.addBatch(await ai.questions(this.deck.recent));
+    } catch {
+      // No retries or provider errors in the public room.
+    }
+    this.generating = false;
+    if (this.canStart() && [...this.players.values()].some(p => !p.isBot && p.connected)) {
+      this.usedFallback = !this.deck.hasGenerated;
+      this.beginAnswering();
+    }
+    this.changed(this);
+  }
+
+  private beginAnswering(custom?: string): boolean {
+    const question = this.deck.draw(custom, this.settings.aiEnabled);
+    if (!question) {
+      this.questionError = custom?.trim()
+        ? "Esa pregunta ya salió o no es válida. Prueba con otra de hasta 160 caracteres."
+        : "No quedan cartas nuevas. Escribe una pregunta para continuar.";
+      return false;
+    }
+    this.roundQuestion = question;
+    this.synonymStatus = "idle";
+    this.suggestions = [];
     this.phase = "secret_answer";
     this.lastScoring = null;
     this.mergeGroups.clear();
@@ -141,14 +184,21 @@ export class GameRoom {
     if (this.phaseTimer) clearTimeout(this.phaseTimer);
     if (this.phase === "secret_answer" && this.phaseEndsAt) {
       const ms = Math.max(0, this.phaseEndsAt - Date.now());
-      this.phaseTimer = setTimeout(() => this.onSecretPhaseEnd(), ms);
+      this.phaseTimer = setTimeout(() => {
+        this.onSecretPhaseEnd();
+        this.changed(this);
+      }, ms);
     }
   }
 
   submitAnswer(playerId: string, text: string): void {
     if (this.phase !== "secret_answer") return;
     const p = this.players.get(playerId);
-    if (!p || p.submitted) return;
+    if (!p || p.submitted || !text.trim()) return;
+    if (this.phaseEndsAt !== null && Date.now() >= this.phaseEndsAt) {
+      this.onSecretPhaseEnd();
+      return;
+    }
     p.answerText = text.trim().slice(0, 120);
     p.submitted = true;
     if ([...this.players.values()].every((pl) => pl.submitted || pl.isBot)) {
@@ -182,6 +232,7 @@ export class GameRoom {
     this.buildAutoGroups();
     this.phase = "reveal_grouping";
     this.phaseEndsAt = null;
+    this.prepareSuggestions();
   }
 
   private buildAutoGroups(): void {
@@ -204,11 +255,11 @@ export class GameRoom {
   mergeAnswerGroups(sourceGroupIds: string[], targetGroupId: string): boolean {
     if (this.phase !== "reveal_grouping") return false;
     const target = this.mergeGroups.get(targetGroupId);
-    if (!target) return false;
+    if (!target || !sourceGroupIds.length || new Set(sourceGroupIds).size !== sourceGroupIds.length || sourceGroupIds.some(id =>
+      id === targetGroupId || !this.mergeGroups.has(id))) return false;
+    this.suggestions = this.suggestions.filter(s => !s.groupIds.includes(targetGroupId));
     for (const sid of sourceGroupIds) {
-      if (sid === targetGroupId) continue;
-      const src = this.mergeGroups.get(sid);
-      if (!src) continue;
+      const src = this.mergeGroups.get(sid)!;
       for (const pid of src) {
         target.add(pid);
         this.playerGroup.set(pid, targetGroupId);
@@ -222,6 +273,8 @@ export class GameRoom {
     if (this.phase !== "reveal_grouping") return false;
     const group = this.mergeGroups.get(groupId);
     if (!group || playerIds.length === 0 || playerIds.length >= group.size || playerIds.some((id) => !group.has(id))) return false;
+    if (new Set(playerIds).size !== playerIds.length) return false;
+    this.suggestions = this.suggestions.filter(s => !s.groupIds.includes(groupId));
     const nextId = uuidv4().slice(0, 8);
     playerIds.forEach((id) => group.delete(id));
     this.mergeGroups.set(nextId, new Set(playerIds));
@@ -229,16 +282,52 @@ export class GameRoom {
     return true;
   }
 
-  getSuggestedMerges(): Array<{ groupIds: string[]; confidence: number; reason: string }> {
-    const entries = [...this.mergeGroups.entries()];
-    const suggestions: Array<{ groupIds: string[]; confidence: number; reason: string }> = [];
-    for (let i = 0; i < entries.length; i++) for (let j = i + 1; j < entries.length; j++) {
-      const a = [...entries[i]![1]].map((id) => this.players.get(id)?.answerText ?? "").join(" ");
-      const b = [...entries[j]![1]].map((id) => this.players.get(id)?.answerText ?? "").join(" ");
-      const confidence = similarityScore(a, b);
-      if (confidence >= 0.5) suggestions.push({ groupIds: [entries[i]![0], entries[j]![0]], confidence: Math.round(confidence * 100), reason: "Comparten palabras clave" });
+  private prepareSuggestions(): void {
+    const groups = [...this.mergeGroups].map(([id, members]) => ({
+      id, text: this.players.get([...members][0])?.answerText ?? "", members: [...members],
+    })).filter(g => g.text);
+    for (const [i, a] of groups.entries()) {
+      for (const b of groups.slice(i + 1)) {
+        const match = answerMatch(a.text, b.text);
+        if (match) this.suggestions.push({ groupIds: [a.id, b.id], ...match });
+      }
     }
-    return suggestions.sort((a, b) => b.confidence - a.confidence).slice(0, 6);
+    if (!this.settings.aiEnabled || !this.ai || groups.length < 2) return;
+
+    const round = this.deck.count;
+    this.synonymStatus = "loading";
+    const current = () => this.phase === "reveal_grouping" && this.deck.count === round;
+    void this.ai.synonyms(this.roundQuestion, groups.map(g => g.text)).then(pairs => {
+      if (!current()) return;
+      this.synonymStatus = "ready";
+      for (const [i, j] of pairs) {
+        const a = groups[i], b = groups[j];
+        if (!a || !b || a === b) continue;
+        const unchanged = [a, b].every(g => {
+          const members = this.mergeGroups.get(g.id);
+          return members?.size === g.members.length && g.members.every(id => members.has(id));
+        });
+        if (!unchanged || this.suggestions.some(s => s.groupIds.includes(a.id) && s.groupIds.includes(b.id))) continue;
+        this.suggestions.push({ groupIds: [a.id, b.id], reason: "Posibles sinónimos · IA" });
+      }
+      this.changed(this);
+    }, () => {
+      if (!current()) return;
+      this.synonymStatus = "unavailable";
+      this.changed(this);
+    });
+  }
+
+  dismissSuggestion(a: string, b: string): void {
+    if (this.phase !== "reveal_grouping") return;
+    const suggestion = this.suggestions.find(s => s.groupIds[0] === a && s.groupIds[1] === b);
+    if (suggestion) suggestion.dismissed = true;
+  }
+
+  getSuggestedMerges(): MergeSuggestion[] {
+    if (this.phase !== "reveal_grouping") return [];
+    return this.suggestions.filter(s => !s.dismissed &&
+      s.groupIds.every(id => this.mergeGroups.has(id))).slice(0, 6);
   }
 
   confirmScores(): boolean {
@@ -264,6 +353,7 @@ export class GameRoom {
         pl.hasPinkCow = up.hasPinkCow;
       }
     }
+    this.synonymStatus = "idle";
     this.lastScoring = result;
     this.phase = "round_result";
     if (result.winners.length > 0) {
@@ -282,6 +372,7 @@ export class GameRoom {
   }
 
   playAgain(): void {
+    if (this.phase !== "game_over") return;
     for (const p of this.players.values()) {
       p.cowCount = 0;
       p.hasPinkCow = false;
@@ -289,7 +380,6 @@ export class GameRoom {
       p.submitted = false;
     }
     this.vaqueroIndex = 0;
-    this.deck = shuffleDeck(SPANISH_QUESTIONS);
     this.phase = "lobby";
     this.lastScoring = null;
     this.roundQuestion = "";
@@ -337,15 +427,8 @@ export class GameRoom {
         ),
         lastScoringSummary: this.lastScoring,
         suggestedMerges: this.getSuggestedMerges(),
-      };
-    } else if (this.lastScoring) {
-      round = {
-        question: this.roundQuestion,
-        phaseEndsAt: null,
-        answers: [],
-        mergeGroups: {},
-        lastScoringSummary: this.lastScoring,
-        suggestedMerges: [],
+        synonymStatus: this.synonymStatus,
+        usedFallback: this.usedFallback,
       };
     }
 
@@ -357,7 +440,11 @@ export class GameRoom {
       round,
       vaqueroIndex: this.vaqueroIndex,
       customQuestionDraft: this.customQuestionDraft,
-      deckRemaining: this.deck.length,
+      deckRemaining: this.deck.remaining,
+      questionsAsked: this.deck.count,
+      aiAvailable: !!this.ai,
+      generating: this.generating,
+      questionError: this.questionError,
     };
   }
 

@@ -4,12 +4,13 @@
   "description": "Prototipo web multijugador de Mente Vacuna (Herd Mentality)",
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.server.json && vite build",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.server.json && vite build",
     "dev": "tsx watch src/server/index.ts",
     "start": "NODE_ENV=production node dist/server/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "npm run build && node scripts/e2e-smoke.mjs"
+    "test:e2e": "npm run build && node scripts/e2e-smoke.mjs",
+    "test:browser": "npm run build && node scripts/e2e-browser.mjs"
   },
   "engines": {
     "node": ">=20"
@@ -23,6 +24,7 @@
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
     "@types/ws": "^8.5.13",
+    "playwright-core": "^1.66.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.3",

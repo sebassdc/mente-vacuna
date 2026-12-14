@@ -1,103 +1,65 @@
-import http from "node:http";
-import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
+import { once } from "node:events";
 import WebSocket from "ws";
+import { startTestServer } from "./test-server.mjs";
 
-const PORT = 3848;
-const base = `http://127.0.0.1:${PORT}`;
+const server = await startTestServer();
+const clients = [];
 
-function wait(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function httpGet(path) {
-  return new Promise((resolve, reject) => {
-    http
-      .get(`${base}${path}`, (res) => {
-        let data = "";
-        res.on("data", (c) => (data += c));
-        res.on("end", () => resolve({ status: res.statusCode, data }));
-      })
-      .on("error", reject);
-  });
-}
-
-async function connectPlayer(url, setup) {
-  const ws = new WebSocket(url);
-  await new Promise((r, j) => {
-    ws.on("open", r);
-    ws.on("error", j);
-  });
-  const joined = new Promise((resolve) => {
-    ws.on("message", (raw) => {
-      const msg = JSON.parse(String(raw));
-      if (msg.type === "joined") resolve(msg.payload);
-    });
-  });
-  setup(ws);
-  const payload = await joined;
-  return { ws, payload };
-}
-
-async function main() {
-  const child = spawn("node", ["dist/server/index.js"], {
-    env: { ...process.env, NODE_ENV: "production", PORT: String(PORT) },
-    stdio: "pipe",
-  });
-
-  for (let i = 0; i < 20; i++) {
-    try {
-      const index = await httpGet("/");
-      if (index.status === 200 && String(index.data).includes("Mente Vacuna")) break;
-    } catch {
-      /* retry */
-    }
-    await wait(300);
+async function connect(name, code) {
+  const ws = new WebSocket(server.url.replace("http:", "ws:"));
+  clients.push(ws);
+  const messages = [];
+  const send = (type, payload) => ws.send(JSON.stringify({ type, payload }));
+  ws.on("message", raw => messages.push(JSON.parse(raw)));
+  async function until(test) {
+    const signal = AbortSignal.timeout(5000);
+    while (!messages.some(test)) await once(ws, "message", { signal });
+    return messages.find(test).payload;
   }
-
-  const url = `ws://127.0.0.1:${PORT}`;
-  const host = await connectPlayer(url, (ws) => {
-    ws.send(JSON.stringify({ type: "create_room", payload: { name: "Host" } }));
-  });
-  const roomCode = host.payload.code;
-
-  const b = await connectPlayer(url, (ws) => {
-    ws.send(JSON.stringify({ type: "join_room", payload: { name: "B", code: roomCode } }));
-  });
-  const c = await connectPlayer(url, (ws) => {
-    ws.send(JSON.stringify({ type: "join_room", payload: { name: "C", code: roomCode } }));
-  });
-
-  host.ws.send(
-    JSON.stringify({ type: "update_notes", payload: { notes: "secreto host" } }),
-  );
-  await wait(200);
-
-  host.ws.send(
-    JSON.stringify({ type: "start_round", payload: { customQuestion: "¿Un color?" } }),
-  );
-  await wait(500);
-
-  const answers = ["rojo", "rojo", "verde"];
-  for (const [sock, text] of [
-    [host, answers[0]],
-    [b, answers[1]],
-    [c, answers[2]],
-  ]) {
-    sock.ws.send(JSON.stringify({ type: "submit_answer", payload: { text } }));
-  }
-  await wait(800);
-
-  host.ws.send(JSON.stringify({ type: "confirm_scores" }));
-  await wait(400);
-
-  console.log("OK e2e: sala", roomCode, "— unión, notas, ronda y puntuación");
-  host.ws.close();
-  b.ws.close();
-  c.ws.close();
-  child.kill();
+  const phase = value => until(m => m.type === "state" && m.payload.public.phase === value);
+  await once(ws, "open", { signal: AbortSignal.timeout(5000) });
+  send(code ? "join_room" : "create_room", { name, code });
+  const joined = await until(m => m.type === "joined");
+  await phase("lobby");
+  return { messages, joined, send, phase, until };
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+try {
+  const index = await fetch(server.url);
+  assert.match(await index.text(), /Mente Vacuna/);
+  const host = await connect("Ana");
+  const b = await connect("Beto", host.joined.code);
+  const c = await connect("Carla", host.joined.code);
+  host.send("update_notes", { notes: "privado" });
+  await host.until(m => m.type === "notes_saved");
+  host.send("update_settings", { settings: { aiEnabled: true } });
+  host.send("start_round", { customQuestion: "¿Una comida?" });
+  const secret = await host.phase("secret_answer");
+  assert.equal(secret.public.settings.aiEnabled, false);
+  await Promise.all([b.phase("secret_answer"), c.phase("secret_answer")]);
+  host.send("submit_answer", { text: "piza" });
+  b.send("submit_answer", { text: "pizza" });
+  c.send("submit_answer", { text: "pan" });
+  const { public: reveal } = await host.phase("reveal_grouping");
+  const [targetGroupId, source] = reveal.round.suggestedMerges[0].groupIds;
+  const merge = { targetGroupId, sourceGroupIds: [source] };
+  b.send("merge_groups", merge);
+  b.send("update_notes", { notes: "fin" });
+  await b.until(m => m.type === "notes_saved");
+  assert.equal(Object.keys(b.messages.filter(m => m.type === "state").at(-1).payload.public.round.mergeGroups).length, 3);
+  host.send("merge_groups", merge);
+  host.send("confirm_scores");
+  for (const client of [host, b, c]) {
+    const result = await client.phase("round_result");
+    assert.deepEqual(result.public.players.map(p => p.cowCount), [1, 1, 0]);
+    assert.equal(result.public.round.lastScoringSummary.pinkCowRecipientId, c.joined.playerId);
+    assert.equal(JSON.stringify(result.public).includes("privado"), false);
+    if (client !== host) assert.equal(JSON.stringify(client.messages).includes("privado"), false);
+  }
+  assert.equal(server.requests.length, 0);
+  console.log("OK · Tres jugadores sin IA, privacidad, permisos, coincidencias y puntajes");
+} finally {
+  for (const client of clients) client.terminate();
+  server.close();
+}

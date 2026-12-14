@@ -4,14 +4,16 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
+import { createOpenRouter } from "./openrouter.js";
 import { GameRoom } from "./room.js";
 import { generateRoomCode } from "./roomCode.js";
 import type { LobbySettings } from "../shared/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT) || 3847;
+const PORT = Number(process.env.PORT ?? 3847);
 const isProd = process.env.NODE_ENV === "production";
 
+const ai = createOpenRouter(process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_MODEL);
 const rooms = new Map<string, GameRoom>();
 const socketPlayer = new WeakMap<WebSocket, { roomCode: string; playerId: string }>();
 const playerSocket = new Map<string, WebSocket>();
@@ -20,7 +22,7 @@ function getOrCreateRoom(code?: string): GameRoom {
   if (code && rooms.has(code)) return rooms.get(code)!;
   let newCode = generateRoomCode();
   while (rooms.has(newCode)) newCode = generateRoomCode();
-  const room = new GameRoom(newCode);
+  const room = new GameRoom(newCode, ai, broadcast);
   rooms.set(newCode, room);
   return room;
 }
@@ -80,7 +82,7 @@ app.get("*", (_req, res) => {
   res.sendFile(path.join(clientDir, "index.html"));
 });
 
-const server = http.createServer(app);
+export const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws) => {
@@ -209,7 +211,7 @@ function handleMessage(
       break;
     }
     case "update_settings": {
-      if (!me.isHost) break;
+      if (!me.isHost || room.phase !== "lobby") break;
       const s = payload.settings as Partial<LobbySettings> | undefined;
       if (s) {
         if ([30, 45, 60, 90].includes(Number(s.roundTimeSeconds))) {
@@ -217,7 +219,7 @@ function handleMessage(
         }
         const target = Number(s.targetCows);
         if (target >= 4 && target <= 20) room.settings.targetCows = target;
-        room.settings.useSpanishDeck = s.useSpanishDeck !== false;
+        if (typeof s.aiEnabled === "boolean") room.setAI(s.aiEnabled);
       }
       broadcast(room);
       break;
@@ -232,7 +234,10 @@ function handleMessage(
       const vaquero = room.getVaquero();
       if (vaquero?.id !== me.id && !me.isHost) break;
       const custom = String(payload.customQuestion ?? "");
-      if (room.startRound(custom || undefined)) broadcast(room);
+      if (room.canStart()) {
+        room.startRound(custom);
+        broadcast(room);
+      }
       break;
     }
     case "submit_answer": {
@@ -240,10 +245,16 @@ function handleMessage(
       broadcast(room);
       break;
     }
+    case "dismiss_suggestion": {
+      if (!me.isHost && room.getVaquero()?.id !== me.id) break;
+      room.dismissSuggestion(String(payload.first), String(payload.second));
+      broadcast(room);
+      break;
+    }
     case "merge_groups": {
       const vaquero = room.getVaquero();
       if (vaquero?.id !== me.id && !me.isHost) break;
-      const sources = (payload.sourceGroupIds as string[]) ?? [];
+      const sources = Array.isArray(payload.sourceGroupIds) ? payload.sourceGroupIds.map(String) : [];
       const target = String(payload.targetGroupId ?? "");
       room.mergeAnswerGroups(sources, target);
       broadcast(room);
@@ -264,6 +275,7 @@ function handleMessage(
       break;
     }
     case "next_round": {
+      if (!me.isHost && room.getVaquero()?.id !== me.id) break;
       if (room.phase !== "round_result") break;
       room.nextRound();
       broadcast(room);
@@ -285,15 +297,7 @@ function handleMessage(
   }
 }
 
-setInterval(() => {
-  for (const room of rooms.values()) {
-    if (room.phase === "secret_answer" && room.phaseEndsAt && Date.now() >= room.phaseEndsAt) {
-      room.onSecretPhaseEnd();
-      broadcast(room);
-    }
-  }
-}, 500);
-
-server.listen(PORT, () => {
-  console.log(`🐄 Mente Vacuna en http://localhost:${PORT}`);
+server.listen(PORT, process.env.HOST || "0.0.0.0", () => {
+  const address = server.address();
+  if (address && typeof address !== "string") console.log(`🐄 Mente Vacuna en http://localhost:${address.port}`);
 });

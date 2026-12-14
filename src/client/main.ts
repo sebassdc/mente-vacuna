@@ -41,6 +41,7 @@ let ws: WebSocket | null = null;
 let timerInterval: number | null = null;
 let reconnectTimer: number | null = null;
 let connectAttempt = 0;
+let notesDebounce: number;
 
 const state: AppState = {
   connected: false,
@@ -123,6 +124,7 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     const token = String(msg.payload.token);
     const nameInput = (document.getElementById("name-input") as HTMLInputElement | null)?.value;
     saveSession(code, token, nameInput?.trim() || "Jugador");
+    state.error = null;
     state.screen = "game";
     state.private = {
       playerId: String(msg.payload.playerId),
@@ -133,7 +135,9 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     if (savedNotes) send("update_notes", { notes: savedNotes });
   }
   if (msg.type === "left_room") {
+    window.clearTimeout(notesDebounce);
     localStorage.removeItem(STORAGE_KEY);
+    state.customQuestion = "";
     state.room = null;
     state.private = null;
     state.screen = "home";
@@ -141,11 +145,17 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     return;
   }
   if (msg.type === "state") {
-    state.room = msg.payload.public as RoomPublicState;
+    const incoming = msg.payload.public as RoomPublicState;
+    if (incoming.phase !== "lobby") state.customQuestion = "";
+    for (const id of state.mergeSelected) {
+      if (incoming.phase !== "reveal_grouping" || !incoming.round?.mergeGroups[id]) state.mergeSelected.delete(id);
+    }
+    state.room = incoming;
     const priv = msg.payload.private as PrivateState | undefined;
     if (priv) {
-      state.private = { ...state.private!, ...priv };
-      if (priv.notes && state.room) {
+      const localNotes = document.querySelector<HTMLTextAreaElement>("#notes-area")?.value;
+      state.private = { ...state.private!, ...priv, notes: localNotes ?? priv.notes };
+      if (localNotes === undefined && priv.notes && state.room) {
         localStorage.setItem(notesStorageKey(state.room.code), priv.notes);
       }
     }
@@ -307,6 +317,10 @@ function renderGame(): void {
   }
 
   const notesOpen = document.querySelector(".notes-drawer.open") !== null;
+  const draft = document.querySelector<HTMLInputElement>("#answer-input")?.value;
+  const active = document.activeElement;
+  const focus = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
 
   app.innerHTML = `
     <header class="logo-row">
@@ -350,8 +364,7 @@ function renderGame(): void {
 
   document.getElementById("copy-link")!.onclick = async () => {
     await navigator.clipboard.writeText(joinUrl);
-    state.error = "Enlace copiado";
-    render();
+    document.getElementById("copy-link")!.textContent = "Enlace copiado";
   };
   document.getElementById("btn-rules-game")!.onclick = () => showRulesModal();
   document.getElementById("btn-leave")!.onclick = () => {
@@ -364,8 +377,8 @@ function renderGame(): void {
     document.getElementById("notes-drawer")!.classList.remove("open");
   };
   const notesArea = document.getElementById("notes-area") as HTMLTextAreaElement;
-  let notesDebounce: number;
   notesArea.oninput = () => {
+    if (state.private) state.private.notes = notesArea.value;
     window.clearTimeout(notesDebounce);
     notesDebounce = window.setTimeout(() => {
       const text = notesArea.value;
@@ -374,7 +387,14 @@ function renderGame(): void {
     }, 400);
   };
 
-  wirePhaseHandlers(room);
+  const answer = document.querySelector<HTMLInputElement>("#answer-input");
+  if (answer && draft !== undefined) answer.value = draft;
+  if (focus) {
+    const input = document.getElementById(focus.id) as HTMLInputElement | HTMLTextAreaElement | null;
+    input?.focus({ preventScroll: true });
+    if (focus.start !== null) input?.setSelectionRange(focus.start, focus.end);
+  }
+  wirePhaseHandlers();
   startTimerTick();
 }
 
@@ -383,32 +403,54 @@ function renderLobby(
   player: ReturnType<typeof me>,
 ): string {
   const host = player?.isHost;
+  const admin = isVaqueroOrHost();
+  const count = room.players.filter(p => p.connected).length;
+  const busy = room.generating;
+  const ai = room.settings.aiEnabled;
+  const missing = Math.max(0, 3 - count);
+  const cards = room.deckRemaining === 1 ? "Queda una carta sin jugar." : `Quedan ${room.deckRemaining} cartas sin jugar.`;
   return `
-    <section class="card">
-      <h2>Lobby</h2>
-      <p>${room.players.length} jugador(es) · mínimo 3</p>
-      ${
-        host
-          ? `
-      <div class="field"><label>Tiempo por ronda</label>
-        <select id="set-time">
-          ${[30, 45, 60, 90].map((t) => `<option value="${t}" ${room.settings.roundTimeSeconds === t ? "selected" : ""}>${t} segundos</option>`).join("")}
-        </select>
+    <section class="card lobby">
+      <h2>Sala de espera</h2>
+      <p class="room-summary">${count} de 20 en línea · ${missing
+        ? (missing === 1 ? "Falta una persona" : "Faltan dos personas") + " para empezar"
+        : "¡Ya pueden jugar!"}</p>
+      ${host ? `
+        <div class="settings-grid">
+          <div><label for="set-time">Tiempo por ronda</label>
+            <select id="set-time" ${busy ? "disabled" : ""}>
+              ${[30, 45, 60, 90].map(t => `<option value="${t}" ${room.settings.roundTimeSeconds === t ? "selected" : ""}>${t} segundos</option>`).join("")}
+            </select>
+          </div>
+          <div><label for="set-target">Vacas para ganar</label>
+            <input type="number" id="set-target" min="4" max="20" value="${room.settings.targetCows}" ${busy ? "disabled" : ""} />
+          </div>
+        </div>
+        ${room.players.length < 4 ? '<button class="btn btn-ghost" id="btn-bots">Completar con bots</button>' : ""}
+      ` : `<p>${room.settings.roundTimeSeconds} segundos por ronda · Meta de ${room.settings.targetCows} vacas</p>`}
+      <div class="deck-info">
+        <div class="row">
+          <strong>${ai ? "Preguntas con IA" : "Mazo en español"}</strong>
+          <span>${room.questionsAsked} ${room.questionsAsked === 1 ? "pregunta jugada" : "preguntas jugadas"} en esta sala</span>
+        </div>
+        ${room.aiAvailable && host ? `
+          <label class="ai-toggle"><input id="set-ai" type="checkbox" ${ai ? "checked" : ""} ${busy ? "disabled" : ""} />
+            Usar IA para preguntas y sinónimos</label>` : ""}
+        ${ai || (room.aiAvailable && host) ? `
+          <p>Con la IA activa, OpenRouter recibe las últimas 30 preguntas de la sala, incluidas las personalizadas, y las respuestas de la ronda al revelarlas. Tus notas siguen siendo privadas.</p>` : ""}
+        ${!ai ? `<p>${room.deckRemaining ? `${cards} Detectamos errores de escritura y sinónimos comunes.` : "Se acabaron las cartas. Escribe una pregunta nueva."}</p>` : ""}
       </div>
-      <div class="field"><label>Vacas para ganar</label>
-        <input type="number" id="set-target" min="4" max="20" value="${room.settings.targetCows}" />
-      </div>
-      <button class="btn btn-ghost" id="btn-bots">Agregar bots de prueba</button>
-      `
-          : "<p class=\"subtitle\">Esperando al anfitrión…</p>"
-      }
-      <div class="field" style="margin-top:1rem">
-        <label>Pregunta personalizada (opcional, vaquero)</label>
-        <input id="custom-q" placeholder="Escribe tu pregunta…" value="${escapeHtml(state.customQuestion)}" />
-      </div>
-      <button class="btn btn-primary" id="btn-start" ${(!player?.isVaquero && !host) || room.players.length < 3 ? "disabled" : ""}>
-        ${room.players.length < 3 ? "Mínimo 3 jugadores" : player?.isVaquero ? "Sacar carta y empezar ronda" : host ? "Empezar ronda (como anfitrión)" : "Esperando al vaquero"}
-      </button>
+      ${admin ? `
+        <div class="field">
+          <label for="custom-q">Tu propia pregunta (opcional)</label>
+          <input id="custom-q" maxlength="160" placeholder="${ai ? "Déjalo en blanco para usar la IA" : "Déjalo en blanco para sacar una carta"}"
+            value="${escapeHtml(state.customQuestion)}" ${busy ? "disabled" : ""} />
+        </div>
+        ${room.questionError ? `<p role="alert" class="question-error">${escapeHtml(room.questionError)}</p>` : ""}
+        <button class="btn btn-primary" id="btn-start" ${missing || busy ? "disabled" : ""}>
+          ${busy ? "Preparando una pregunta nueva…" : "Empezar ronda"}
+        </button>
+      ` : `<p role="status">${busy ? "Preparando una pregunta nueva…" : "Espera a que empiece la ronda."}</p>`}
     </section>
   `;
 }
@@ -420,6 +462,8 @@ function renderSecret(room: RoomPublicState, player: ReturnType<typeof me>): str
     <section class="card">
       <p class="subtitle">Pregunta</p>
       <p class="question-big">${escapeHtml(room.round?.question ?? "")}</p>
+      ${room.round?.usedFallback ? '<p class="hint">La IA no encontró una pregunta nueva. Usamos una carta del mazo.</p>' : ""}
+      ${room.settings.aiEnabled ? '<p class="hint">Al revelar, OpenRouter revisará las respuestas para sugerir sinónimos.</p>' : ""}
       ${renderTimer()}
       ${
         !submitted
@@ -437,44 +481,55 @@ function renderSecret(room: RoomPublicState, player: ReturnType<typeof me>): str
 }
 
 function renderReveal(room: RoomPublicState): string {
-  const groups = room.round?.mergeGroups ?? {};
-  const answers = room.round?.answers ?? [];
-  const byGroup = new Map<string, typeof answers>();
-  for (const a of answers) {
-    if (!byGroup.has(a.groupId)) byGroup.set(a.groupId, []);
-    byGroup.get(a.groupId)!.push(a);
-  }
+  const round = room.round!;
+  const admin = isVaqueroOrHost();
+  const groups = Object.entries(round.mergeGroups).map(([id, members]) => ({
+    id, items: members.map(pid => round.answers.find(a => a.playerId === pid)!),
+  }));
+  const labels = new Map(groups.map(g => [g.id, escapeHtml(g.items[0].text || "Sin respuesta")]));
+  const status = round.synonymStatus === "loading" ? "Buscando sinónimos… Puedes seguir agrupando."
+    : round.synonymStatus === "unavailable" ? "La IA no respondió. Sigues teniendo las sugerencias locales."
+    : !round.suggestedMerges.length ? "No quedan sugerencias. Puedes agrupar a mano." : "";
 
   return `
-    <section class="card">
-      <p class="question-big">${escapeHtml(room.round?.question ?? "")}</p>
-      <p class="subtitle" style="text-align:center;margin-bottom:1rem">
-        ${isVaqueroOrHost() ? "Toca respuestas para fusionar grupos equivalentes, luego confirma." : "El vaquero agrupa las respuestas…"}
-      </p>
-      ${(room.round?.suggestedMerges?.length && isVaqueroOrHost()) ? `<div class="suggestions"><strong>💡 Sugerencias</strong>${room.round.suggestedMerges.map((s) => `<button class="suggestion" data-suggestion="${escapeHtml(JSON.stringify(s.groupIds))}">Fusionar (${s.confidence}%)</button>`).join("")}</div>` : ""}
+    <section class="card review">
+      <h2 class="question-big">${escapeHtml(round.question)}</h2>
+      ${admin ? `
+        <p>Revisa las coincidencias antes de puntuar. También puedes seleccionar varios grupos para unirlos.</p>
+        <div class="suggestions">
+          ${round.suggestedMerges.map(({ groupIds: [a, b], reason }) => `
+            <div class="pair">
+              <div><small>${escapeHtml(reason)}</small>
+                <strong>«${labels.get(a)}» y «${labels.get(b)}»</strong></div>
+              <div class="pair-actions" data-first="${a}" data-second="${b}">
+                <button class="btn btn-primary suggest-merge">Unir</button>
+                <button class="btn btn-ghost dismiss">Descartar</button>
+              </div>
+            </div>`).join("")}
+          <div role="status" class="hint">${status}</div>
+        </div>` : "<p>La manada está revisando las respuestas…</p>"}
       <div class="answer-grid" id="answer-grid">
-        ${[...byGroup.entries()]
-          .map(([gid, items]) => {
-            const text = items.map((i) => i.text).find((t) => t) ?? "(vacío)";
-            const sel = state.mergeSelected.has(gid) ? "selected-merge" : "";
-            return `
-            <div class="answer-card ${sel}" data-gid="${escapeHtml(gid)}">
-              <strong>${escapeHtml(text)}</strong> <span class="group-tag">${items.length} · grupo ${gid.slice(0, 4)}</span>
-              <div class="who">${items.map((i) => escapeHtml(i.playerName)).join(", ")}</div>
+        ${groups.map(({id, items}) => {
+          const selected = state.mergeSelected.has(id);
+          return `
+            <div class="answer-card ${selected ? "selected-merge" : ""}">
+              <button class="group-toggle" data-gid="${id}" aria-pressed="${selected}" ${admin ? "" : "disabled"}>
+                <strong>${labels.get(id)}</strong><span class="group-tag">${items.length}</span>
+              </button>
+              ${items.map(item => `
+                <div class="who">
+                  <span>${escapeHtml(item.playerName)}${items.length > 1 ? ` · ${escapeHtml(item.text || "Sin respuesta")}` : ""}</span>
+                  ${admin && items.length > 1 ? `<button class="split" data-group="${id}" data-player="${item.playerId}"
+                    aria-label="Separar a ${escapeHtml(item.playerName)}">Separar</button>` : ""}
+                </div>`).join("")}
             </div>`;
-          })
-          .join("")}
+        }).join("")}
       </div>
-      ${
-        isVaqueroOrHost()
-          ? `
-        <div class="row" style="margin-top:1rem">
-          <button class="btn btn-ghost" id="btn-merge">Fusionar seleccionados</button>
+      ${admin ? `
+        <div class="row review-actions">
+          <button class="btn btn-ghost" id="btn-merge" ${state.mergeSelected.size < 2 ? "disabled" : ""}>Unir seleccionados (${state.mergeSelected.size})</button>
           <button class="btn btn-primary" id="btn-confirm">Confirmar puntajes</button>
-        </div>
-      `
-          : ""
-      }
+        </div>` : ""}
     </section>
   `;
 }
@@ -484,7 +539,7 @@ function renderRoundResult(room: RoomPublicState): string {
   let text = "Ronda terminada.";
   if (s?.tiedMajority) text = "Empate a la mayoría: nadie gana vaca.";
   else if (s?.majorityPlayerIds.length)
-    text = `Mayoría: +1 vaca para ${s.majorityPlayerIds.length} jugador(es).`;
+    text = `Cada integrante del grupo mayoritario gana una vaca (${s.majorityPlayerIds.length} jugadores).`;
   if (s?.pinkCowMoved && s.pinkCowRecipientId) {
     const name = room.players.find((p) => p.id === s.pinkCowRecipientId)?.name ?? "?";
     text += ` La Vaca Rosa va para ${name}.`;
@@ -492,7 +547,7 @@ function renderRoundResult(room: RoomPublicState): string {
   const blocked = s?.blockedAtTarget ?? [];
   const blockedHtml =
     blocked.length > 0
-      ? `<div class="blocked-msg">⚠️ ${blocked.map((id) => room.players.find((p) => p.id === id)?.name).join(", ")} tiene la meta pero la Vaca Rosa le bloquea la victoria.</div>`
+      ? `<div class="blocked-msg">⚠️ ${escapeHtml(blocked.map((id) => room.players.find((p) => p.id === id)?.name).join(", "))} tiene la meta pero la Vaca Rosa le bloquea la victoria.</div>`
       : "";
 
   return `
@@ -520,15 +575,22 @@ function renderGameOver(room: RoomPublicState): string {
   `;
 }
 
-function wirePhaseHandlers(room: RoomPublicState): void {
+function wirePhaseHandlers(): void {
+  document.getElementById("set-ai")?.addEventListener("change", e => {
+    send("update_settings", { settings: { aiEnabled: (e.target as HTMLInputElement).checked } });
+  });
+  document.getElementById("custom-q")?.addEventListener("input", e => {
+    state.customQuestion = (e.target as HTMLInputElement).value;
+    document.querySelector(".question-error")?.remove();
+  });
   document.getElementById("set-time")?.addEventListener("change", (e) => {
     send("update_settings", {
-      settings: { ...room.settings, roundTimeSeconds: Number((e.target as HTMLSelectElement).value) },
+      settings: { roundTimeSeconds: Number((e.target as HTMLSelectElement).value) },
     });
   });
   document.getElementById("set-target")?.addEventListener("change", (e) => {
     send("update_settings", {
-      settings: { ...room.settings, targetCows: Number((e.target as HTMLInputElement).value) },
+      settings: { targetCows: Number((e.target as HTMLInputElement).value) },
     });
   });
   document.getElementById("btn-bots")?.addEventListener("click", () => send("add_bots"));
@@ -539,9 +601,10 @@ function wirePhaseHandlers(room: RoomPublicState): void {
   });
   document.getElementById("btn-submit")?.addEventListener("click", () => {
     const text = (document.getElementById("answer-input") as HTMLInputElement).value;
-    send("submit_answer", { text });
+    if (text.trim()) send("submit_answer", { text });
+    else document.getElementById("answer-input")?.focus();
   });
-  document.querySelectorAll(".answer-card").forEach((el) => {
+  document.querySelectorAll(".group-toggle").forEach((el) => {
     el.addEventListener("click", () => {
       if (!isVaqueroOrHost()) return;
       const gid = (el as HTMLElement).dataset.gid!;
@@ -550,10 +613,22 @@ function wirePhaseHandlers(room: RoomPublicState): void {
       render();
     });
   });
-  document.querySelectorAll<HTMLButtonElement>(".suggestion").forEach((el) => el.addEventListener("click", () => {
-    const ids = JSON.parse(el.dataset.suggestion ?? "[]") as string[];
-    if (ids.length === 2) send("merge_groups", { sourceGroupIds: [ids[1]], targetGroupId: ids[0] });
-  }));
+  document.querySelectorAll<HTMLElement>(".pair-actions").forEach(el => {
+    const { first, second } = el.dataset;
+    el.querySelector(".suggest-merge")!.addEventListener("click", () => {
+      state.mergeSelected.clear();
+      send("merge_groups", { sourceGroupIds: [second], targetGroupId: first });
+    });
+    el.querySelector(".dismiss")!.addEventListener("click", () => {
+      send("dismiss_suggestion", { first, second });
+    });
+  });
+  document.querySelectorAll<HTMLElement>(".split").forEach(el => {
+    el.onclick = () => {
+      state.mergeSelected.clear();
+      send("split_group", { groupId: el.dataset.group, playerIds: [el.dataset.player] });
+    };
+  });
   document.getElementById("btn-merge")?.addEventListener("click", () => {
     const ids = [...state.mergeSelected];
     if (ids.length < 2) {
