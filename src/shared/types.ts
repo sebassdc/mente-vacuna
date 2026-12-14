@@ -1,3 +1,5 @@
+export const MAX_PLAYERS = 30;
+
 export type GamePhase =
   | "lobby"
   | "secret_answer"

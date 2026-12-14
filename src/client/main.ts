@@ -1,4 +1,9 @@
-import type { RoomPublicState } from "../shared/types";
+import { html, nothing, render as patch } from "lit-html";
+import { repeat } from "lit-html/directives/repeat.js";
+import { keyed } from "lit-html/directives/keyed.js";
+import { cow, icon, pinkCow, wordmark } from "./art";
+import { RoundMotion, measureCards, reduced, sound, syncClock, toggleSound, unlockAudio } from "./motion";
+import { MAX_PLAYERS, type RoomPublicState } from "../shared/types";
 
 interface PrivateState {
   playerId: string;
@@ -51,7 +56,14 @@ function rememberSession(next: Session | null): void {
 }
 
 let ws: WebSocket | null = null;
-let timerInterval: number | null = null;
+const motion = new RoundMotion(render);
+let restoring = false;
+let pending: "create" | "join" | null = null;
+let copied = false;
+let copyTimeout: number;
+reduced.addEventListener("change", () => { if (reduced.matches) motion.skip(); });
+document.addEventListener("pointerdown", unlockAudio);
+document.addEventListener("keydown", unlockAudio);
 let reconnectTimer: number | null = null;
 let connectAttempt = 0;
 let notesDebounce: number;
@@ -96,6 +108,9 @@ function connectSocket(): void {
     window.clearTimeout(connectionTimeout);
     if (socket !== ws) return;
     state.connected = false;
+    pending = null;
+    restoring = true;
+    motion.reset();
     if (event.code === 4001) {
       returnHome("Tu partida sigue en otra pestaña.", true);
     } else render();
@@ -123,7 +138,10 @@ function send(type: string, payload?: Record<string, unknown>): boolean {
 
 function returnHome(message: string | null = null, moved = false): void {
   window.clearTimeout(notesDebounce);
-  if (timerInterval) window.clearInterval(timerInterval);
+  motion.reset();
+  pending = null;
+  copied = false;
+  restoring = false;
   if (session && !moved) {
     try { localStorage.removeItem(notesStorageKey(session.code)); } catch { /* Sin almacenamiento */ }
   }
@@ -134,10 +152,10 @@ function returnHome(message: string | null = null, moved = false): void {
   state.private = null;
   state.screen = "home";
   state.error = message;
-  document.querySelector("dialog")?.remove();
-  document.querySelector(".modal-backdrop")?.remove();
+  document.querySelectorAll<HTMLDialogElement>("dialog[open]").forEach(d => d.close());
   if (location.pathname.startsWith("/join/")) history.replaceState(null, "", "/");
   render();
+  window.scrollTo(0, 0);
 }
 
 function leaveRoom(): void {
@@ -159,16 +177,16 @@ function confirmAction(title: string, detail: string, label: string, action: () 
   const dialog = document.createElement("dialog");
   dialog.className = "modal";
   dialog.setAttribute("aria-labelledby", "confirm-title");
-  dialog.innerHTML = `
-    <h2 id="confirm-title">${escapeHtml(title)}</h2>
-    <p>${escapeHtml(detail)}</p>
+  patch(html`
+    <h2 id="confirm-title">${title}</h2>
+    <p>${detail}</p>
     <div class="row">
-      <button class="btn btn-ghost" autofocus>Cancelar</button>
-      <button class="btn btn-danger" id="confirm-action">${escapeHtml(label)}</button>
-    </div>`;
+      <button class="btn ghost" autofocus>Cancelar</button>
+      <button class="btn danger" id="confirm-action">${label}</button>
+    </div>`, dialog);
   document.body.append(dialog);
   dialog.onclose = () => dialog.remove();
-  dialog.querySelector(".btn-ghost")!.addEventListener("click", () => dialog.close());
+  dialog.querySelector(".ghost")!.addEventListener("click", () => dialog.close());
   dialog.querySelector("#confirm-action")!.addEventListener("click", () => {
     dialog.close();
     action();
@@ -185,6 +203,7 @@ function askToLeave(force = false): void {
 
 function handleServerMessage(msg: { type: string; payload: Record<string, unknown> }): void {
   if (msg.type === "error") {
+    pending = null;
     state.error = String(msg.payload.message ?? "Error");
     if (session && /Sala no encontrada|Sesión no encontrada/i.test(state.error)) {
       returnHome(state.error);
@@ -198,6 +217,7 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     return;
   }
   if (msg.type === "joined") {
+    pending = null;
     const code = String(msg.payload.code);
     const token = String(msg.payload.token);
     rememberSession({ code, token });
@@ -228,10 +248,19 @@ function handleServerMessage(msg: { type: string; payload: Record<string, unknow
     for (const id of state.mergeSelected) {
       if (incoming.phase !== "reveal_grouping" || !incoming.round?.mergeGroups[id]) state.mergeSelected.delete(id);
     }
+    const animateCards = !motion.dealing && state.room?.phase === "reveal_grouping" &&
+      incoming.phase === "reveal_grouping" && !incoming.paused && !state.room.paused &&
+      Object.keys(incoming.round!.mergeGroups).join() !== Object.keys(state.room.round!.mergeGroups).join()
+        ? measureCards() : null;
+    motion.update(restoring ? null : state.room, incoming, priv.playerId);
+    restoring = false;
+    const changedPhase = state.room?.phase !== incoming.phase;
     state.room = incoming;
-    const localNotes = document.querySelector<HTMLTextAreaElement>("#notes-area")?.value;
-    state.private = { ...priv, notes: localNotes ?? state.private?.notes ?? priv.notes };
+    state.private = { ...priv, notes: state.private?.notes ?? priv.notes };
     render();
+    animateCards?.();
+    if (changedPhase && !document.querySelector("dialog[open]") && scrollY > 80)
+      window.scrollTo({ top: 0, behavior: reduced.matches ? "instant" : "smooth" });
   }
 }
 
@@ -245,530 +274,403 @@ function isVaqueroOrHost(): boolean {
   return !!p && (p.isVaquero || p.isHost);
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+function rules() {
+  return html`<dialog class="modal" id="rules" aria-labelledby="rules-title">
+    <h2 id="rules-title">¿Cómo se juega?</h2>
+    <ol>
+      <li>El Vaquero lee la pregunta. Escribe lo que crees que responderá la mayoría.</li>
+      <li>Cuando todos respondan o se acabe el tiempo, se voltean las cartas.</li>
+      <li>El anfitrión o el Vaquero agrupa las respuestas equivalentes antes de puntuar.</li>
+      <li>Cada persona del grupo más grande suma una vaca. Si hay empate, nadie suma.</li>
+      <li>Si solo hay una persona con una respuesta única, se lleva la Vaca Rosa.</li>
+      <li>Gana quien llegue a la meta sin la Vaca Rosa.</li>
+    </ol>
+    <form method="dialog"><button class="btn primary" id="close-rules">Entendido</button></form>
+  </dialog>`;
 }
 
-function renderHome(): void {
-  if (session) {
-    app.innerHTML = `<section class="card">
-      <h2>Volviendo a la sala ${escapeHtml(session.code)}…</h2>
-      <p>Si perdiste la conexión, tu puesto se reserva durante 90 segundos.</p>
-      <button class="btn btn-danger" id="force-leave">Forzar salida</button>
-    </section>`;
-    document.getElementById("force-leave")!.onclick = () => askToLeave(true);
-    return;
+function tools(game = false) {
+  return html`<div class="tools">
+    ${game ? html`<button id="notes-fab" class="round-btn" aria-label="Mis notas" title="Mis notas"
+      @click=${() => document.querySelector<HTMLDialogElement>("#notes-drawer")!.showModal()}>
+      ${icon("notes")}<span>Mis notas</span></button>` : nothing}
+    <button class="round-btn icon-only" id="sound" @click=${() => { toggleSound(); render(); }}
+      aria-label="Sonido" aria-pressed=${String(sound)} title=${sound ? "Silenciar" : "Activar sonido"}>
+      ${icon(sound ? "sound" : "mute")}</button>
+    <button class=${game ? "round-btn icon-only" : "round-btn"} id=${game ? "btn-rules-game" : "btn-rules"} aria-label="¿Cómo se juega?"
+      @click=${() => document.querySelector<HTMLDialogElement>("#rules")!.showModal()}>
+      ${icon("book")}${game ? nothing : html`<span>Cómo jugar</span>`}</button>
+    ${game ? html`<button class="round-btn exit" id="btn-leave" @click=${() => askToLeave(!state.connected)}>
+      ${icon("leave")} Salir</button>` : nothing}
+  </div>`;
+}
+
+function enter(action: "create" | "join") {
+  if (pending || !state.connected) return;
+  const name = document.querySelector<HTMLInputElement>("#name-input")!;
+  const code = document.querySelector<HTMLInputElement>("#code-input")!;
+  if (!name.value.trim() || (action === "join" && !code.value.trim())) {
+    const target = name.value.trim() ? code : name;
+    target.focus();
+    state.error = target === name ? "Escribe tu nombre para jugar." : "Escribe el código de la sala.";
+  } else {
+    state.error = null;
+    pending = action;
+    send(action + "_room", { name: name.value.trim(), code: code.value.trim() });
   }
-  const name = document.querySelector<HTMLInputElement>("#name-input")?.value ?? "";
-  const joinCode = document.querySelector<HTMLInputElement>("#code-input")?.value ?? location.pathname.match(/\/join\/([A-Za-z0-9]+)/)?.[1]?.toUpperCase() ?? "";
-  app.innerHTML = `
-    <div class="logo-row">
-      <span class="logo">🐄</span>
-      <div>
-        <h1>Mente Vacuna</h1>
-        <p class="subtitle">Piensa como la manada… ¡o agárrate la Vaca Rosa!</p>
-      </div>
-    </div>
-    <div class="card">
-      <div class="field">
-        <label for="name-input">Tu nombre</label>
-        <input id="name-input" value="${escapeHtml(name)}" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
-      </div>
-      <div class="row">
-      <button type="button" class="btn btn-primary" id="btn-create" ${!state.connected ? "disabled" : ""}>Crear sala</button>
-      </div>
-      <hr style="margin:1.25rem 0;border:none;border-top:2px dashed #dfe6e9" />
-      <div class="field">
-        <label for="code-input">Código de sala</label>
-        <input id="code-input" maxlength="6" placeholder="ABCDE" value="${escapeHtml(joinCode)}" />
-      </div>
-      <button type="button" class="btn btn-secondary" id="btn-join" style="width:100%" ${!state.connected ? "disabled" : ""}>Unirse</button>
-      <p style="margin-top:1rem;font-size:0.9rem;opacity:0.8">
-        <button class="btn btn-ghost" type="button" id="btn-rules" style="padding:0.4rem 0.8rem;font-size:0.85rem">¿Cómo se juega?</button>
-      </p>
-    </div>
-    ${state.error ? `<div class="toast">${escapeHtml(state.error)}</div>` : ""}
-    ${!state.connected ? `<div class="connection-status" role="status"><span class="connection-dot"></span>Sin conexión. Reintentando…</div>` : ""}
-  `;
-  let createHandledAt = 0;
-  const createRoom = (event?: Event) => {
-    event?.preventDefault();
-    if (Date.now() - createHandledAt < 500) return;
-    createHandledAt = Date.now();
-    const name = (document.getElementById("name-input") as HTMLInputElement).value.trim();
-    if (!name) {
-      state.error = "Escribe tu nombre";
-      render();
-      return;
-    }
-    if (send("create_room", { name })) {
-      state.error = "Creando sala…";
-      render();
-    }
-  };
-  const createButton = document.getElementById("btn-create")!;
-  createButton.addEventListener("click", createRoom);
-  createButton.addEventListener("pointerup", createRoom);
-  createButton.addEventListener("touchend", createRoom, { passive: false });
-  document.getElementById("btn-join")!.onclick = () => {
-    const name = (document.getElementById("name-input") as HTMLInputElement).value.trim();
-    const code = (document.getElementById("code-input") as HTMLInputElement).value.trim();
-    if (!name || !code) {
-      state.error = "Nombre y código obligatorios";
-      render();
-      return;
-    }
-    send("join_room", { name, code });
-  };
-  document.getElementById("btn-rules")!.onclick = () => showRulesModal();
+  render();
 }
 
-function showRulesModal(): void {
-  const backdrop = document.createElement("div");
-  backdrop.className = "modal-backdrop";
-  backdrop.innerHTML = `
-    <div class="modal" role="dialog">
-      <h2>¿Cómo se juega?</h2>
-      <ol style="line-height:1.55;padding-left:1.2rem">
-        <li>El <strong>Vaquero</strong> lee una pregunta (carta o personalizada).</li>
-        <li>Todos escriben una respuesta secreta antes de que acabe el tiempo.</li>
-        <li>Se revelan las respuestas. El grupo <strong>más numeroso</strong> gana <strong>+1 vaca</strong> cada uno.</li>
-        <li>Si hay <strong>empate</strong> a la mayoría, nadie gana vaca.</li>
-        <li>Quien sea el <strong>único</strong> con una respuesta distinta recibe la <strong>Vaca Rosa</strong>.</li>
-        <li>Ganas al llegar a <strong>8 vacas</strong> (u otra meta) <strong>sin</strong> la Vaca Rosa.</li>
-      </ol>
-      <button class="btn btn-primary" id="close-rules">Entendido</button>
-    </div>
-  `;
-  document.body.appendChild(backdrop);
-  backdrop.querySelector("#close-rules")!.addEventListener("click", () => backdrop.remove());
-  backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) backdrop.remove();
-  });
-}
-
-function renderTimer(): string {
-  const ends = state.room?.round?.phaseEndsAt;
-  if (!ends || state.room?.phase !== "secret_answer") return "";
-  return `
-    <div class="timer-wrap" id="timer-wrap">
-      <div class="timer-head"><strong>⏱ Tiempo para responder</strong><span class="timer-label" id="timer-label">--</span></div>
-      <div class="timer-bar"><div class="timer-fill" id="timer-fill"></div></div>
-    </div>
-  `;
-}
-
-function startTimerTick(): void {
-  if (timerInterval) window.clearInterval(timerInterval);
-  if (!state.room?.round?.phaseEndsAt) return;
-  timerInterval = window.setInterval(() => {
-    const ends = state.room?.round?.phaseEndsAt;
-    const total = (state.room?.settings.roundTimeSeconds ?? 60) * 1000;
-    if (!ends || state.room?.phase !== "secret_answer") return;
-    const left = Math.max(0, ends - Date.now());
-    const fill = document.getElementById("timer-fill");
-    const label = document.getElementById("timer-label");
-    if (!fill || !label) return;
-    const pct = (left / total) * 100;
-    fill.style.width = `${pct}%`;
-    fill.style.background =
-      pct < 20 ? "var(--timer-urgent)" : pct < 45 ? "var(--timer-warn)" : "var(--timer-ok)";
-    label.textContent = `${Math.ceil(left / 1000)} s`;
-  }, 100);
-}
-
-function renderGame(): void {
-  const room = state.room!;
-  const player = me();
-  const joinUrl = `${location.origin}/join/${room.code}`;
-
-  let phaseBlock = "";
-  if (room.phase === "lobby") {
-    phaseBlock = renderLobby(room, player);
-  } else if (room.phase === "secret_answer") {
-    phaseBlock = renderSecret(room, player);
-  } else if (room.phase === "reveal_grouping") {
-    phaseBlock = renderReveal(room);
-  } else if (room.phase === "round_result") {
-    phaseBlock = renderRoundResult(room);
-  } else if (room.phase === "game_over") {
-    phaseBlock = renderGameOver(room);
-  }
-
-  const notesOpen = document.querySelector(".notes-drawer.open") !== null;
-  const draft = document.querySelector<HTMLInputElement>("#answer-input")?.value;
-  const active = document.activeElement;
-  const focus = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
-    ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
-
-  app.innerHTML = `
-    <header class="logo-row">
-      <span class="logo">🐄</span>
-      <div style="flex:1">
-        <h1>Mente Vacuna</h1>
-        <p class="subtitle">Sala <span class="room-code">${escapeHtml(room.code)}</span>
-          <button type="button" class="btn btn-ghost" id="copy-link" style="padding:0.25rem 0.6rem;font-size:0.8rem;margin-left:0.5rem">Copiar enlace</button>
-        </p>
-      </div>
-      <button type="button" class="btn btn-ghost" id="btn-rules-game" style="padding:0.4rem">?</button>
-      <button type="button" class="btn btn-danger" id="btn-leave" style="padding:0.4rem 0.7rem">Salir</button>
+function home() {
+  if (session) return html`<section class="card restore">
+    ${cow()}<h2>Volviendo a la sala ${session.code}…</h2>
+    <p>Reservamos tu puesto durante 90 segundos.</p>
+    <button class="btn danger" id="force-leave" @click=${() => askToLeave(true)}>Forzar salida</button>
+  </section>`;
+  const invite = location.pathname.match(/^\/join\/([A-Za-z0-9]{5})$/)?.[1]?.toUpperCase() ?? "";
+  const disabled = !state.connected || !!pending;
+  return html`<main class="home">
+    <header class="home-bar">
+      <span class="capacity">${icon("people")} 3–${MAX_PLAYERS} jugadores</span>
+      ${tools()}
     </header>
-    ${!state.connected ? `<div class="card pause" role="status">
-      <strong>Sin conexión. Intentando volver…</strong>
-      <p>Reservamos tu puesto durante 90 segundos.</p>
-      <button class="btn btn-danger" id="force-leave">Forzar salida</button>
-    </div>` : ""}
-    ${room.paused ? `<section class="card pause" role="status">
-      <h2>Partida en pausa</h2>
-      <p>Necesitamos tres jugadores en línea. Comparte el enlace o espera a que vuelvan.</p>
-      <p>${room.phase === "secret_answer" ? "Guardamos las respuestas y el tiempo restante."
-        : "Si entra alguien nuevo, descartaremos esta ronda sin puntuar porque las respuestas ya son públicas."}</p>
-      ${player?.isHost && room.players.length < 20 ? '<button class="btn btn-primary" id="btn-bots">Completar con bots</button>' : ""}
-    </section>` : ""}
-    <div ${room.paused || !state.connected ? 'inert class="inactive"' : ""}>${phaseBlock}</div>
-    <section class="card">
-      <h3>Marcador</h3>
-      <div class="players-grid">
-        ${room.players
-          .map(
-            (p) => `
-          <div class="player-chip ${p.isVaquero ? "vaquero" : ""} ${!p.connected ? "disconnected" : ""}">
-            <div>${escapeHtml(p.name)}${p.id === state.private?.playerId ? " <span class=you-badge>Tú</span>" : ""}${p.isVaquero ? " 🤠" : ""}</div>
-            ${p.isHost ? '<small class="host-badge">Anfitrión</small>' : ""}
-            ${!p.connected ? "<small>Sin conexión · puesto reservado</small>" : ""}
-            <div class="cows">🐮 ${p.cowCount}${p.hasPinkCow ? '<span class="pink-badge">Vaca Rosa</span>' : ""}</div>
-            ${room.phase === "secret_answer" ? `<small>${p.hasSubmitted ? "✓ Listo" : "…"}</small>` : ""}
-          </div>`,
-          )
-          .join("")}
+    <div class="home-body">
+      <div class="poster">
+        <div class="sun"></div>
+        <div class="mascot">${cow()}</div>
+        ${wordmark()}
+        <p>Piensa como la manada.<br>¡Evita a la <strong>Vaca Rosa</strong>!</p>
       </div>
-    </section>
-    ${player?.isHost ? `<details class="card manage" ${document.querySelector(".manage[open]") ? "open" : ""}>
-      <summary>Administrar sala</summary>
-      ${room.players.filter(p => p.id !== player.id).map(p => `
-        <div class="manage-player">
-          <strong>${escapeHtml(p.name)}</strong>
-          <button class="btn btn-ghost kick" data-id="${p.id}">Expulsar</button>
-        </div>`).join("")}
-      <div class="row">
-        <button class="btn btn-ghost" id="restart-game">Reiniciar partida</button>
-        <button class="btn btn-danger" id="close-room">Cerrar sala para todos</button>
-      </div>
-    </details>` : ""}
-    ${state.error ? `<div class="toast">${escapeHtml(state.error)}</div>` : ""}
-    <button type="button" class="notes-fab" id="notes-fab">📝 Mis notas</button>
-    <aside class="notes-drawer ${notesOpen ? "open" : ""}" id="notes-drawer">
-      <div class="row" style="justify-content:space-between">
-        <h3 style="margin:0">Mis notas</h3>
-        <button type="button" class="btn btn-ghost" id="notes-close" style="padding:0.3rem 0.6rem">✕</button>
-      </div>
-      <p class="subtitle" style="font-size:0.8rem">Solo tú ves esto. Se guarda en este dispositivo.</p>
-      <textarea maxlength="8000" id="notes-area" placeholder="Apuntes sobre la manada…">${escapeHtml(state.private?.notes ?? "")}</textarea>
-    </aside>
-  `;
-
-  document.getElementById("copy-link")!.onclick = async () => {
-    await navigator.clipboard.writeText(joinUrl);
-    document.getElementById("copy-link")!.textContent = "Enlace copiado";
-  };
-  document.getElementById("btn-rules-game")!.onclick = () => showRulesModal();
-  document.getElementById("btn-leave")!.onclick = () => askToLeave(!state.connected);
-  document.getElementById("force-leave")?.addEventListener("click", () => askToLeave(true));
-  document.getElementById("restart-game")?.addEventListener("click", () =>
-    confirmAction("¿Reiniciar la partida?", "Todos volverán a la sala de espera con cero vacas. Se conservarán las notas y el historial de preguntas.",
-      "Reiniciar", () => send("restart_game")));
-  document.getElementById("close-room")?.addEventListener("click", () =>
-    confirmAction("¿Cerrar la sala para todos?", "La partida terminará y nadie podrá volver con este código.",
-      "Cerrar sala", () => send("close_room")));
-  document.querySelectorAll<HTMLButtonElement>(".kick").forEach(button => {
-    const target = room.players.find(p => p.id === button.dataset.id)!;
-    button.onclick = () => confirmAction(`¿Expulsar a ${target.name}?`,
-      target.isBot ? "El bot dejará la partida y perderá sus vacas." :
-        "Perderá su puesto y sus vacas. Podrá volver a entrar con el código de la sala.",
-      "Expulsar", () => send("kick_player", { playerId: target.id }));
-  });
-  document.getElementById("notes-fab")!.onclick = () => {
-    document.getElementById("notes-drawer")!.classList.add("open");
-  };
-  document.getElementById("notes-close")!.onclick = () => {
-    document.getElementById("notes-drawer")!.classList.remove("open");
-  };
-  const notesArea = document.getElementById("notes-area") as HTMLTextAreaElement;
-  notesArea.oninput = () => {
-    if (state.private) state.private.notes = notesArea.value;
-    const text = notesArea.value;
-    try { localStorage.setItem(notesStorageKey(room.code), text); } catch { /* Sin almacenamiento */ }
-    window.clearTimeout(notesDebounce);
-    notesDebounce = window.setTimeout(() => {
-      if (state.connected) send("update_notes", { notes: text });
-    }, 400);
-  };
-
-  const answer = document.querySelector<HTMLInputElement>("#answer-input");
-  if (answer && draft !== undefined) answer.value = draft;
-  if (focus) {
-    const input = document.getElementById(focus.id) as HTMLInputElement | HTMLTextAreaElement | null;
-    input?.focus({ preventScroll: true });
-    if (focus.start !== null) input?.setSelectionRange(focus.start, focus.end);
-  }
-  wirePhaseHandlers();
-  startTimerTick();
+      <section class="ticket card" aria-labelledby="play-title">
+        <div class="stamp">${icon("star")}<h2 id="play-title">${invite ? "¡Te invitaron!" : "¡A jugar!"}</h2>${icon("star")}</div>
+        <form @submit=${(e: Event) => { e.preventDefault(); enter(invite ? "join" : "create"); }}>
+          <label for="name-input">Tu nombre</label>
+          <input id="name-input" maxlength="24" placeholder="Ej. Ana" autocomplete="nickname" />
+          ${invite ? html`<input id="code-input" type="hidden" .value=${invite} />` : nothing}
+          <button class="btn primary full" type="submit" id=${invite ? "btn-join" : "btn-create"} ?disabled=${disabled}>
+            ${pending === "create" ? "Creando sala…" : invite ? (pending ? "Entrando…" : "Unirme a " + invite) : "Crear sala"} ${icon("right")}</button>
+        </form>
+        ${invite ? html`<a class="other-room" href="/">Crear otra sala</a>` : html`
+          <div class="divider"><span>o únete con un código</span></div>
+          <form class="join" @submit=${(e: Event) => { e.preventDefault(); enter("join"); }}>
+            <input id="code-input" aria-label="Código de sala" maxlength="5" placeholder="ABCDE"
+              autocomplete="off" autocapitalize="characters" spellcheck="false" />
+            <button class="btn gold" type="submit" id="btn-join" ?disabled=${disabled}>${pending === "join" ? "Entrando…" : "Unirse"}</button>
+          </form>`}
+        <div class="message" role="status">${state.connected ? state.error : "Conectando con la manada…"}</div>
+      </section>
+    </div>
+  </main>`;
 }
 
-function renderLobby(
-  room: RoomPublicState,
-  player: ReturnType<typeof me>,
-): string {
-  const host = player?.isHost;
-  const admin = isVaqueroOrHost();
+async function copyLink() {
+  const code = state.room!.code;
+  const url = `${location.origin}/join/${code}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    if (state.room?.code !== code) return;
+    copied = true;
+    render();
+    clearTimeout(copyTimeout);
+    copyTimeout = window.setTimeout(() => { copied = false; render(); }, 2000);
+  } catch {
+    window.prompt("Copia el enlace de la sala", url);
+  }
+}
+
+function notes() {
+  return html`<dialog class="modal" id="notes-drawer" aria-label="Mis notas">
+      <form method="dialog" class="between"><h2>Mis notas</h2>
+        <button class="round-btn icon-only" id="notes-close" aria-label="Cerrar notas">${icon("close")}</button>
+      </form>
+      <p>${icon("lock")} Solo tú puedes leerlas.</p>
+      <textarea id="notes-area" maxlength="8000" rows="10" placeholder="Apuntes sobre la manada…"
+        aria-label="Mis notas" .value=${state.private?.notes ?? ""} @input=${saveNotes}></textarea>
+    </dialog>`;
+}
+
+function saveNotes(e: Event) {
+  if (!state.private || !state.room) return;
+  const text = (e.target as HTMLTextAreaElement).value;
+  state.private.notes = text;
+  try { localStorage.setItem(notesStorageKey(state.room.code), text); } catch { /* Sin almacenamiento */ }
+  clearTimeout(notesDebounce);
+  notesDebounce = window.setTimeout(() => {
+    if (state.connected) send("update_notes", { notes: text });
+  }, 400);
+}
+
+function manage(room: RoomPublicState) {
+  return html`<details class="manage">
+    <summary>Administrar sala</summary>
+    ${repeat(room.players.filter(p => !p.isHost), p => p.id, p => html`
+      <div class="between"><b>${p.name}</b>
+        <button class="text-btn kick" @click=${() => confirmAction(`¿Expulsar a ${p.name}?`,
+          p.isBot ? "El bot dejará la partida y perderá sus vacas." : "Perderá su puesto y sus vacas. Podrá volver a entrar con el código.",
+          "Expulsar", () => send("kick_player", { playerId: p.id }))}>Expulsar</button>
+      </div>`)}
+    <button class="btn ghost full" id="restart-game" @click=${() => confirmAction("¿Reiniciar la partida?",
+      "Todos volverán a la sala de espera con cero vacas. Se conservarán las notas y el historial de preguntas.",
+      "Reiniciar", () => send("restart_game"))}>Reiniciar partida</button>
+    <button class="btn danger full" id="close-room" @click=${() => confirmAction("¿Cerrar la sala para todos?",
+      "La partida terminará y nadie podrá volver con este código.", "Cerrar sala", () => send("close_room"))}>
+      Cerrar sala para todos</button>
+  </details>`;
+}
+
+function board(room: RoomPublicState) {
+  const playing = room.phase === "secret_answer";
+  return html`<aside class="card board">
+    <div class="between"><h2>La manada</h2>
+      <span class="count">${icon("people")} ${room.players.filter(p => p.connected).length}/${MAX_PLAYERS}</span>
+    </div>
+    <div class="players-grid">
+      ${repeat(room.players, p => p.id, p => html`
+        <div class="player-chip ${p.hasPinkCow ? "pink" : ""} ${p.connected ? "" : "offline"}">
+          <span class="avatar" aria-hidden="true">${p.isBot ? cow(false) : Array.from(p.name)[0]?.toUpperCase()}</span>
+          <div class="who">
+            <strong>${p.name}</strong>${p.id === state.private?.playerId ? html`<span class="you-badge">Tú</span>` : nothing}
+            <small>${!p.connected ? "Puesto reservado" : playing ? (p.hasSubmitted ? "✓ Listo" : "Pensando…")
+              : [p.isHost && "Anfitrión", p.isVaquero && "Vaquero", p.isBot && "Bot"].filter(Boolean).join(" · ") || "Jugador"}</small>
+          </div>
+          <div class="points" aria-label=${p.cowCount + " vacas" + (p.hasPinkCow ? ", con la Vaca Rosa" : "")}>
+            ${p.hasPinkCow ? pinkCow() : icon("star")}
+            ${keyed(p.cowCount, html`<b class=${motion.celebrate && room.round?.lastScoringSummary?.majorityPlayerIds.includes(p.id) ? "pop" : ""}>${p.cowCount}</b>`)}
+          </div>
+        </div>`)}
+    </div>
+    ${me()?.isHost ? manage(room) : nothing}
+  </aside>`;
+}
+
+function bots() {
+  return html`<button class="btn ghost" id="btn-bots" @click=${() => send("add_bots")}>Completar con bots</button>`;
+}
+
+function lobby(room: RoomPublicState) {
   const count = room.players.filter(p => p.connected).length;
   const busy = room.generating;
   const ai = room.settings.aiEnabled;
-  const missing = Math.max(0, 3 - count);
-  const cards = room.deckRemaining === 1 ? "Queda una carta sin jugar." : `Quedan ${room.deckRemaining} cartas sin jugar.`;
-  return `
-    <section class="card lobby">
-      <h2>Sala de espera</h2>
-      <p class="room-summary">${count} de 20 en línea · ${missing
-        ? (missing === 1 ? "Falta una persona" : "Faltan dos personas") + " para empezar"
-        : "¡Ya pueden jugar!"}</p>
-      ${host ? `
-        <div class="settings-grid">
-          <div><label for="set-time">Tiempo por ronda</label>
-            <select id="set-time" ${busy ? "disabled" : ""}>
-              ${[30, 45, 60, 90].map(t => `<option value="${t}" ${room.settings.roundTimeSeconds === t ? "selected" : ""}>${t} segundos</option>`).join("")}
-            </select>
-          </div>
-          <div><label for="set-target">Vacas para ganar</label>
-            <input type="number" id="set-target" min="4" max="20" value="${room.settings.targetCows}" ${busy ? "disabled" : ""} />
-          </div>
-        </div>
-        ${count < 4 && room.players.length < 20 ? '<button class="btn btn-ghost" id="btn-bots">Completar con bots</button>' : ""}
-      ` : `<p>${room.settings.roundTimeSeconds} segundos por ronda · Meta de ${room.settings.targetCows} vacas</p>`}
-      <div class="deck-info">
-        <div class="row">
-          <strong>${ai ? "Preguntas con IA" : "Mazo en español"}</strong>
-          <span>${room.questionsAsked} ${room.questionsAsked === 1 ? "pregunta jugada" : "preguntas jugadas"} en esta sala</span>
-        </div>
-        ${room.aiAvailable && host ? `
-          <label class="ai-toggle"><input id="set-ai" type="checkbox" ${ai ? "checked" : ""} ${busy ? "disabled" : ""} />
-            Usar IA para preguntas y sinónimos</label>` : ""}
-        ${ai || (room.aiAvailable && host) ? `
-          <p>Con la IA activa, OpenRouter recibe las últimas 30 preguntas de la sala, incluidas las personalizadas, y las respuestas de la ronda al revelarlas. Tus notas siguen siendo privadas.</p>` : ""}
-        ${!ai ? `<p>${room.deckRemaining ? `${cards} Detectamos errores de escritura y sinónimos comunes.` : "Se acabaron las cartas. Escribe una pregunta nueva."}</p>` : ""}
+  const host = me()?.isHost;
+  const settings = (settings: object) => send("update_settings", { settings });
+  return html`<section class="card lobby">
+    <span class="kicker">Ronda ${room.questionsAsked + 1}</span>
+    <h2>Sala de espera</h2>
+    <div class="lobby-status between">
+      <strong role="status">${count < 3 ? count === 1 ? "Faltan dos para jugar" : "Falta uno para jugar" : "¡Ya pueden jugar!"}</strong>
+      ${host && count < 4 && room.players.length < MAX_PLAYERS ? bots() : nothing}
+    </div>
+    ${host ? html`<div class="settings-grid">
+      <div><label for="set-time">Tiempo por ronda</label>
+        <select id="set-time" ?disabled=${busy}
+          @change=${(e: Event) => settings({ roundTimeSeconds: Number((e.target as HTMLSelectElement).value) })}>
+          ${[30,45,60,90].map(t => html`<option value=${t} .selected=${room.settings.roundTimeSeconds === t}>${t} segundos</option>`)}
+        </select>
       </div>
-      ${admin ? `
-        <div class="field">
-          <label for="custom-q">Tu propia pregunta (opcional)</label>
-          <input id="custom-q" maxlength="160" placeholder="${ai ? "Déjalo en blanco para usar la IA" : "Déjalo en blanco para sacar una carta"}"
-            value="${escapeHtml(state.customQuestion)}" ${busy ? "disabled" : ""} />
-        </div>
-        ${room.questionError ? `<p role="alert" class="question-error">${escapeHtml(room.questionError)}</p>` : ""}
-        <button class="btn btn-primary" id="btn-start" ${missing || busy ? "disabled" : ""}>
-          ${busy ? "Preparando una pregunta nueva…" : "Empezar ronda"}
-        </button>
-      ` : `<p role="status">${busy ? "Preparando una pregunta nueva…" : "Espera a que empiece la ronda."}</p>`}
-    </section>
-  `;
+      <div><label for="set-target">Vacas para ganar</label>
+        <input type="number" id="set-target" min="4" max="20" .value=${String(room.settings.targetCows)}
+          ?disabled=${busy} @change=${(e: Event) => {
+            const el = e.target as HTMLInputElement;
+            if (el.value && el.validity.valid) settings({ targetCows: Number(el.value) });
+            else el.value = String(room.settings.targetCows);
+          }}/>
+      </div>
+    </div>` : html`<p>${room.settings.roundTimeSeconds} segundos por ronda · Meta de ${room.settings.targetCows} vacas</p>`}
+    <div class="deck-info">
+      ${room.aiAvailable && host ? html`<label class="ai-toggle">
+        <input id="set-ai" type="checkbox" .checked=${ai} ?disabled=${busy}
+          @change=${(e: Event) => settings({ aiEnabled: (e.target as HTMLInputElement).checked })}/>
+        Usar IA para preguntas y sinónimos</label>` : nothing}
+      ${ai || (room.aiAvailable && host) ? html`<p>Con IA, OpenRouter recibe las últimas 30 preguntas y las respuestas reveladas. Tus notas son privadas.</p>` : nothing}
+      ${!ai && (!room.deckRemaining || !room.aiAvailable || !host) ? html`<p>${room.deckRemaining ? `Mazo en español · ${room.deckRemaining} cartas disponibles` : "Se acabaron las cartas. Escribe una pregunta nueva."}</p>` : nothing}
+    </div>
+    ${isVaqueroOrHost() ? html`<form @submit=${(e: Event) => {
+      e.preventDefault();
+      if (count >= 3 && !busy) send("start_round", { customQuestion: state.customQuestion });
+    }}>
+      <label for="custom-q">Tu propia pregunta <small>(opcional)</small></label>
+      <input id="custom-q" maxlength="160" placeholder=${ai ? "En blanco para usar la IA" : "En blanco para sacar una carta"}
+        .value=${state.customQuestion} ?disabled=${busy}
+        @input=${(e: Event) => {
+          state.customQuestion = (e.target as HTMLInputElement).value;
+          if (room.questionError) { room.questionError = null; render(); }
+        }}/>
+      ${room.questionError ? html`<p role="alert" class="question-error">${room.questionError}</p>` : nothing}
+      <button class="btn primary full" id="btn-start" ?disabled=${count < 3 || busy}>
+        ${busy ? "Preparando la pregunta…" : "Empezar ronda"} ${icon("right")}</button>
+    </form>` : html`<p role="status">${busy ? "Preparando la pregunta…" : "Espera a que empiece la ronda."}</p>`}
+  </section>`;
 }
 
-function renderSecret(room: RoomPublicState, player: ReturnType<typeof me>): string {
-  const submitted = player?.hasSubmitted;
-  const draft = state.private?.myAnswer ?? "";
-  return `
-    <section class="card">
-      <p class="subtitle">Pregunta</p>
-      <p class="question-big">${escapeHtml(room.round?.question ?? "")}</p>
-      ${room.round?.usedFallback ? '<p class="hint">La IA no encontró una pregunta nueva. Usamos una carta del mazo.</p>' : ""}
-      ${room.settings.aiEnabled ? '<p class="hint">Al revelar, OpenRouter revisará las respuestas para sugerir sinónimos.</p>' : ""}
-      ${renderTimer()}
-      ${
-        !submitted
-          ? `
-        <div class="field">
-          <label>Tu respuesta secreta</label>
-          <input id="answer-input" maxlength="120" placeholder="Escribe aquí…" value="${escapeHtml(draft)}" />
-        </div>
-        <button class="btn btn-secondary" id="btn-submit">Bloquear respuesta</button>
-      `
-          : `<p style="text-align:center;font-weight:700">✓ Respuesta enviada. Esperando a la manada…</p>`
-      }
-    </section>
-  `;
+function answer(room: RoomPublicState) {
+  const submitted = me()?.hasSubmitted;
+  const players = room.players.filter(p => p.connected && !p.isBot);
+  return html`<section class="card question">
+    <div class="between">
+      <span class="kicker">Ronda ${room.questionsAsked}</span>
+      <span class="count" role="status">${icon("tick")} ${players.filter(p => p.hasSubmitted).length}/${players.length} respuestas</span>
+    </div>
+    <h2>${room.round!.question}</h2>
+    <div id="timer-wrap">
+      <div class="between">${icon("time")} <strong>${room.paused ? "En pausa" : "Tiempo restante"}</strong>
+        <span id="timer-label" role="timer"></span></div>
+      <div class="timer-bar"><div id="timer-fill"></div></div>
+    </div>
+    ${submitted ? html`<div class="locked" role="status">
+      <div>${icon("lock")} Respuesta guardada</div><p>Esperando a la manada…</p></div>`
+    : html`<form @submit=${(e: Event) => {
+      e.preventDefault();
+      const input = document.querySelector<HTMLInputElement>("#answer-input")!;
+      if (!input.value.trim()) return input.focus();
+      send("submit_answer", { text: input.value });
+    }}>
+      <label for="answer-input">Tu respuesta secreta</label>
+      <input id="answer-input" maxlength="120" autocomplete="off" placeholder="Escribe aquí…" required />
+      <button id="btn-submit" class="btn primary full">${icon("lock")} Bloquear respuesta</button>
+    </form>`}
+    ${room.round?.usedFallback ? html`<p class="hint">Usamos una carta del mazo porque la IA no encontró otra pregunta.</p>` : nothing}
+    ${room.settings.aiEnabled ? html`<p class="hint">Al revelar, OpenRouter revisará las respuestas para sugerir sinónimos.</p>` : nothing}
+  </section>`;
 }
 
-function renderReveal(room: RoomPublicState): string {
+function merge(ids: string[]) {
+  if (ids.length < 2) return;
+  send("merge_groups", { targetGroupId: ids[0], sourceGroupIds: ids.slice(1) });
+  state.mergeSelected.clear();
+}
+
+function review(room: RoomPublicState) {
   const round = room.round!;
   const admin = isVaqueroOrHost();
   const groups = Object.entries(round.mergeGroups).map(([id, members]) => ({
     id, items: members.map(pid => round.answers.find(a => a.playerId === pid)!),
   }));
-  const labels = new Map(groups.map(g => [g.id, escapeHtml(g.items[0].text || "Sin respuesta")]));
+  const labels = new Map(groups.map(g => [g.id, g.items[0].text || "Sin respuesta"]));
   const status = round.synonymStatus === "loading" ? "Buscando sinónimos… Puedes seguir agrupando."
     : round.synonymStatus === "unavailable" ? "La IA no respondió. Sigues teniendo las sugerencias locales."
-    : !round.suggestedMerges.length ? "No quedan sugerencias. Puedes agrupar a mano." : "";
-
-  return `
-    <section class="card review">
-      <h2 class="question-big">${escapeHtml(round.question)}</h2>
-      ${admin ? `
-        <p>Revisa las coincidencias antes de puntuar. También puedes seleccionar varios grupos para unirlos.</p>
-        <div class="suggestions">
-          ${round.suggestedMerges.map(({ groupIds: [a, b], reason }) => `
-            <div class="pair">
-              <div><small>${escapeHtml(reason)}</small>
-                <strong>«${labels.get(a)}» y «${labels.get(b)}»</strong></div>
-              <div class="pair-actions" data-first="${a}" data-second="${b}">
-                <button class="btn btn-primary suggest-merge">Unir</button>
-                <button class="btn btn-ghost dismiss">Descartar</button>
-              </div>
-            </div>`).join("")}
-          <div role="status" class="hint">${status}</div>
-        </div>` : "<p>La manada está revisando las respuestas…</p>"}
-      <div class="answer-grid" id="answer-grid">
-        ${groups.map(({id, items}) => {
-          const selected = state.mergeSelected.has(id);
-          return `
-            <div class="answer-card ${selected ? "selected-merge" : ""}">
-              <button class="group-toggle" data-gid="${id}" aria-pressed="${selected}" ${admin ? "" : "disabled"}>
-                <strong>${labels.get(id)}</strong><span class="group-tag">${items.length}</span>
-              </button>
-              ${items.map(item => `
-                <div class="who">
-                  <span>${escapeHtml(item.playerName)}${items.length > 1 ? ` · ${escapeHtml(item.text || "Sin respuesta")}` : ""}</span>
-                  ${admin && items.length > 1 ? `<button class="split" data-group="${id}" data-player="${item.playerId}"
-                    aria-label="Separar a ${escapeHtml(item.playerName)}">Separar</button>` : ""}
-                </div>`).join("")}
-            </div>`;
-        }).join("")}
+    : !round.suggestedMerges.length ? "Puedes seleccionar varias cartas para unirlas." : "";
+  const dealing = motion.dealing;
+  return html`<section class="card review">
+    <div class="between review-header">
+      <span class="kicker" role="status">${dealing ? "¿Quién coincidió?" : "Respuestas"}</span>
+      ${dealing ? html`<button id="skip-reveal" class="text-btn" @click=${() => motion.skip()}>Saltar ${icon("skip")}</button>`
+        : html`<span class="count">${groups.length} ${groups.length === 1 ? "grupo" : "grupos"}</span>`}
+    </div>
+    <h2>${round.question}</h2>
+    <div class="answer-grid" id="answer-grid" ?inert=${dealing}>
+      ${repeat(groups, g => g.id, ({id, items}, i) => {
+        const selected = state.mergeSelected.has(id);
+        const hidden = motion.isHidden(id);
+        return html`<div class="answer-card ${selected ? "selected-merge" : ""} ${hidden ? "face-down" : ""}"
+          style=${`--delay:${Math.min(i * 45, 190)}ms`}>
+          <div class="card-back" aria-hidden="true">${cow(false)}</div>
+          <div class="card-front" aria-hidden=${String(hidden)}>
+            <button class="group-toggle" data-gid=${id} aria-pressed=${String(selected)} ?disabled=${!admin}
+              @click=${() => {
+                if (selected) state.mergeSelected.delete(id);
+                else state.mergeSelected.add(id);
+                render();
+              }}>
+              <strong>${labels.get(id)}</strong>
+              <span class="group-tag ${items.length > 1 ? "match" : ""}">${items.length}</span>
+            </button>
+            ${repeat(items, item => item.playerId, item => html`<div class="member">
+              <span>${item.playerName}${items.length > 1 && item.text !== labels.get(id) ? " · " + (item.text || "Sin respuesta") : ""}</span>
+              ${admin && items.length > 1 ? html`<button class="split text-btn" aria-label=${"Separar a " + item.playerName}
+                @click=${() => send("split_group", { groupId: id, playerIds: [item.playerId] })}>Separar</button>` : nothing}
+            </div>`)}
+          </div>
+        </div>`;
+      })}
+    </div>
+    ${!dealing ? html`<div class="review-controls">
+      ${admin ? html`<div class="suggestions">
+        ${repeat(round.suggestedMerges, s => s.groupIds.join(), ({ groupIds: [a, b], reason }) => html`
+          <div class="pair">
+            <div><small>${reason}</small><strong>«${labels.get(a)}» y «${labels.get(b)}»</strong></div>
+            <div class="row">
+              <button class="btn primary suggest-merge" @click=${() => merge([a,b])}>Unir</button>
+              <button class="btn ghost dismiss" @click=${() => send("dismiss_suggestion", { first:a, second:b })}>Descartar</button>
+            </div>
+          </div>`)}
+        ${status ? html`<div role="status" class="hint">${status}</div>` : nothing}
       </div>
-      ${admin ? `
-        <div class="row review-actions">
-          <button class="btn btn-ghost" id="btn-merge" ${state.mergeSelected.size < 2 ? "disabled" : ""}>Unir seleccionados (${state.mergeSelected.size})</button>
-          <button class="btn btn-primary" id="btn-confirm">Confirmar puntajes</button>
-        </div>` : ""}
-    </section>
-  `;
+      <div class="row review-actions">
+        <button class="btn ghost" id="btn-merge" ?disabled=${state.mergeSelected.size < 2}
+          @click=${() => merge([...state.mergeSelected])}>Unir seleccionados (${state.mergeSelected.size})</button>
+        <button class="btn primary" id="btn-confirm" @click=${() => send("confirm_scores")}>Confirmar puntajes</button>
+      </div>` : html`<p>La manada está revisando las respuestas…</p>`}
+    </div>` : nothing}
+  </section>`;
 }
 
-function renderRoundResult(room: RoomPublicState): string {
-  const s = room.round?.lastScoringSummary;
-  let text = "Ronda terminada.";
-  if (s?.tiedMajority) text = "Empate a la mayoría: nadie gana vaca.";
-  else if (s?.majorityPlayerIds.length)
-    text = `Cada integrante del grupo mayoritario gana una vaca (${s.majorityPlayerIds.length} jugadores).`;
-  if (s?.pinkCowMoved && s.pinkCowRecipientId) {
-    const name = room.round?.resultNames[s.pinkCowRecipientId] ?? "alguien que salió";
-    text += ` La Vaca Rosa va para ${name}.`;
-  }
-  const blocked = s?.blockedAtTarget ?? [];
-  const blockedHtml =
-    blocked.length > 0
-      ? `<div class="blocked-msg">⚠️ ${escapeHtml(blocked.map((id) => room.round?.resultNames[id]).join(", "))} tiene la meta pero la Vaca Rosa le bloquea la victoria.</div>`
-      : "";
-
-  return `
-    <section class="card result-card ${s?.pinkCowMoved ? "pink-moment" : ""}">
-      <h2>Resultado</h2>
-      <p>${escapeHtml(text)}</p>
-      ${blockedHtml}
-      <button class="btn btn-primary" id="btn-next" ${!isVaqueroOrHost() ? "disabled" : ""}>Siguiente ronda</button>
-    </section>
-  `;
+function results(room: RoomPublicState) {
+  const round = room.round!;
+  const { winners, pinkCowRecipientId, majorityPlayerIds, tiedMajority, blockedAtTarget } = round.lastScoringSummary!;
+  const names = (ids: string[]) => ids.map(id => round.resultNames[id]).join(", ");
+  const over = room.phase === "game_over";
+  const recipient = pinkCowRecipientId && round.resultNames[pinkCowRecipientId];
+  return html`<section class="card result-card ${motion.celebrate ? "celebrate" : ""}">
+    ${over ? html`<div class="victory" aria-hidden="true">${icon("star")}${cow()}${icon("star")}</div>` : nothing}
+    <span class="kicker">${over ? "Fin de la partida" : "Resultado · Ronda " + room.questionsAsked}</span>
+    <h2>${over ? `¡${names(winners)} ${winners.length > 1 ? "ganan" : "gana"}!` :
+      tiedMajority ? "¡Empate!" : majorityPlayerIds.length === Object.keys(round.resultNames).length ? "¡Toda la manada!" : "¡Hay mayoría!"}</h2>
+    ${tiedMajority ? html`<p>Nadie suma vacas esta ronda.</p>` : html`
+      <strong class="earned">${icon("star")} +1 vaca · ${majorityPlayerIds.length} jugadores</strong>
+      <p>${names(majorityPlayerIds)}</p>`}
+    ${recipient ? html`<div class="pink-moment">
+      <div class="cow-arrival" role="img" aria-label="Un cerdito disfrazado de vaca con un cuerno torcido">${pinkCow()}</div>
+      <div>
+        <span class="eyebrow">Vaca Rosa</span>
+        ${motion.previousOwner ? html`<small>De ${motion.previousOwner} para</small>` : nothing}
+        <strong>${recipient}</strong>
+      </div>
+    </div>` : nothing}
+    ${blockedAtTarget.length ? html`<p>La Vaca Rosa impide ganar a ${names(blockedAtTarget)}.</p>` : nothing}
+    ${isVaqueroOrHost() ? html`<button class="btn primary full" id=${over ? "btn-replay" : "btn-next"}
+      @click=${() => send(over ? "play_again" : "next_round")}>${over ? "Jugar de nuevo" : "Siguiente ronda"} ${icon("right")}</button>`
+      : html`<p>Espera a que el anfitrión o el Vaquero continúe.</p>`}
+  </section>`;
 }
 
-function renderGameOver(room: RoomPublicState): string {
-  const s = room.round?.lastScoringSummary;
-  const winners = (s?.winners ?? [])
-    .map((id) => room.round?.resultNames[id])
-    .filter(Boolean);
-  return `
-    <section class="card celebrate">
-      <div class="emoji">🎉🐄🎉</div>
-      <h2>¡${winners.length ? escapeHtml(winners.join(" y ")) : "Alguien"} gana!</h2>
-      <p>Meta alcanzada con ${room.settings.targetCows} vacas y sin la Vaca Rosa.</p>
-      <button class="btn btn-secondary" id="btn-replay" ${!isVaqueroOrHost() ? "disabled" : ""}>Jugar de nuevo</button>
-    </section>
-  `;
+function game(room: RoomPublicState) {
+  const phase = room.phase === "lobby" ? lobby(room) : room.phase === "secret_answer" ? answer(room) :
+    room.phase === "reveal_grouping" ? review(room) : results(room);
+  return html`<main class="game">
+    <header class="game-bar">
+      ${wordmark()}
+      <div class="room-link">Sala <strong class="room-code">${room.code}</strong>
+        <button class="text-btn" id="copy-link" aria-label="Copiar enlace" @click=${copyLink}>
+          ${icon(copied ? "tick" : "copy")} ${copied ? "¡Copiado!" : "Copiar enlace"}</button>
+      </div>
+      ${tools(true)}
+    </header>
+    <div class="play-area">
+      <div class="stage">
+        ${!state.connected ? html`<div class="card pause" role="status">
+          <strong>Sin conexión. Intentando volver…</strong>
+          <p>Reservamos tu puesto durante 90 segundos.</p>
+          <button class="btn danger" id="force-leave" @click=${() => askToLeave(true)}>Forzar salida</button>
+        </div>` : nothing}
+        ${room.paused ? html`<section class="card pause" role="status">
+          <h2>Partida en pausa</h2>
+          <p>Necesitamos tres jugadores en línea. Comparte el enlace o espera a que vuelvan.</p>
+          <p>${room.phase === "secret_answer" ? "Guardamos las respuestas y el tiempo restante."
+            : "Si entra alguien nuevo, descartaremos esta ronda sin puntuar porque las respuestas ya son públicas."}</p>
+          ${me()?.isHost && room.players.length < MAX_PLAYERS ? bots() : nothing}
+        </section>` : nothing}
+        <div ?inert=${room.paused || !state.connected}>${keyed(room.phase + room.questionsAsked, phase)}</div>
+      </div>
+      ${board(room)}
+    </div>
+    ${notes()}
+    ${state.error ? html`<div class="toast" role="status">${state.error}</div>` : nothing}
+  </main>`;
 }
 
-function wirePhaseHandlers(): void {
-  document.getElementById("set-ai")?.addEventListener("change", e => {
-    send("update_settings", { settings: { aiEnabled: (e.target as HTMLInputElement).checked } });
-  });
-  document.getElementById("custom-q")?.addEventListener("input", e => {
-    state.customQuestion = (e.target as HTMLInputElement).value;
-    document.querySelector(".question-error")?.remove();
-  });
-  document.getElementById("set-time")?.addEventListener("change", (e) => {
-    send("update_settings", {
-      settings: { roundTimeSeconds: Number((e.target as HTMLSelectElement).value) },
-    });
-  });
-  document.getElementById("set-target")?.addEventListener("change", (e) => {
-    send("update_settings", {
-      settings: { targetCows: Number((e.target as HTMLInputElement).value) },
-    });
-  });
-  document.getElementById("btn-bots")?.addEventListener("click", () => send("add_bots"));
-  document.getElementById("btn-start")?.addEventListener("click", () => {
-    const cq = (document.getElementById("custom-q") as HTMLInputElement | null)?.value ?? "";
-    state.customQuestion = cq;
-    send("start_round", { customQuestion: cq });
-  });
-  document.getElementById("btn-submit")?.addEventListener("click", () => {
-    const text = (document.getElementById("answer-input") as HTMLInputElement).value;
-    if (text.trim()) send("submit_answer", { text });
-    else document.getElementById("answer-input")?.focus();
-  });
-  document.querySelectorAll(".group-toggle").forEach((el) => {
-    el.addEventListener("click", () => {
-      if (!isVaqueroOrHost()) return;
-      const gid = (el as HTMLElement).dataset.gid!;
-      if (state.mergeSelected.has(gid)) state.mergeSelected.delete(gid);
-      else state.mergeSelected.add(gid);
-      render();
-    });
-  });
-  document.querySelectorAll<HTMLElement>(".pair-actions").forEach(el => {
-    const { first, second } = el.dataset;
-    el.querySelector(".suggest-merge")!.addEventListener("click", () => {
-      state.mergeSelected.clear();
-      send("merge_groups", { sourceGroupIds: [second], targetGroupId: first });
-    });
-    el.querySelector(".dismiss")!.addEventListener("click", () => {
-      send("dismiss_suggestion", { first, second });
-    });
-  });
-  document.querySelectorAll<HTMLElement>(".split").forEach(el => {
-    el.onclick = () => {
-      state.mergeSelected.clear();
-      send("split_group", { groupId: el.dataset.group, playerIds: [el.dataset.player] });
-    };
-  });
-  document.getElementById("btn-merge")?.addEventListener("click", () => {
-    const ids = [...state.mergeSelected];
-    if (ids.length < 2) {
-      state.error = "Selecciona al menos 2 grupos";
-      render();
-      return;
-    }
-    const target = ids[0]!;
-    send("merge_groups", { sourceGroupIds: ids.slice(1), targetGroupId: target });
-    state.mergeSelected.clear();
-  });
-  document.getElementById("btn-confirm")?.addEventListener("click", () => send("confirm_scores"));
-  document.getElementById("btn-next")?.addEventListener("click", () => send("next_round"));
-  document.getElementById("btn-replay")?.addEventListener("click", () => send("play_again"));
-}
-
-function render(): void {
-  if (state.screen === "home" || !state.room) renderHome();
-  else renderGame();
+function render() {
+  patch(html`${state.screen === "home" || !state.room ? home() : game(state.room)}${rules()}`, app);
+  syncClock(state.room);
 }
 
 connectSocket();

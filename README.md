@@ -25,10 +25,18 @@ npm start
 ## Cómo jugar
 
 1. **Crear sala** o **unirse** con código y nombre.
-2. Comparte el enlace `/join/CODIGO` con tus amigos (3–20 jugadores).
+2. Comparte el enlace `/join/CODIGO` con tus amigos (3–30 jugadores, incluidos los bots).
 3. El anfitrión puede ajustar tiempo de ronda y vacas para ganar, y usar **Completar con bots** para probar en solitario.
 4. Cada ronda: el **Vaquero** saca pregunta → respuestas secretas con temporizador → revelación y fusión de grupos → puntuación.
 5. **Mis notas** se guarda en el navegador y en la memoria del servidor para tu sesión. Solo tú recibes el texto.
+
+## Cartas, animaciones y sonido
+
+La interfaz actualiza los elementos que cambian con Lit y mantiene los campos de texto, las notas y el marcador en su sitio. Las ilustraciones y las fuentes se sirven desde el juego.
+
+Las cartas se voltean por tandas cuando el servidor revela las respuestas. Pulsa **Saltar** para verlas todas enseguida. Si vuelves a la sala durante la revisión, verás los grupos directamente. Al confirmar los puntos, un cerdito disfrazado de vaca anuncia quién recibe la Vaca Rosa.
+
+El botón del altavoz activa los sonidos de la partida. Están apagados al principio y la preferencia se guarda en el dispositivo. El juego respeta la opción de reducir movimiento del sistema.
 
 ## Salir, recuperar el puesto y administrar la sala
 
@@ -76,7 +84,7 @@ npm run test:e2e
 npm run test:browser
 ```
 
-Las pruebas de WebSocket y navegador usan puertos locales temporales. Las pruebas cubren salidas simultáneas en salas de 3, 5 y 20 personas, reservas de 90 segundos con reloj simulado, permisos y privacidad. Chromium prueba rondas con OpenRouter simulado, recargas, pestañas duplicadas y salida sin conexión. Usa `CHROMIUM_PATH` si el ejecutable está fuera de `/usr/bin/chromium` o instala Chromium con `npx playwright-core install chromium` antes de ejecutarla.
+Las pruebas de WebSocket y navegador usan puertos locales temporales. Las pruebas cubren salidas simultáneas en salas de 3, 5, 20 y 30 personas, reservas de 90 segundos con reloj simulado, permisos y privacidad. Chromium prueba rondas con OpenRouter simulado, recargas, pestañas duplicadas y salida sin conexión. Usa `CHROMIUM_PATH` si el ejecutable está fuera de `/usr/bin/chromium` o instala Chromium con `npx playwright-core install chromium` antes de ejecutarla.
 
 ## Tecnología
 

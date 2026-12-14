@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { createOpenRouter } from "./openrouter.js";
 import { GameRoom } from "./room.js";
 import { generateRoomCode } from "./roomCode.js";
-import type { LobbySettings } from "../shared/types.js";
+import { MAX_PLAYERS, type LobbySettings } from "../shared/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3847);
@@ -157,7 +157,7 @@ function handleMessage(
       if (!name) return send(ws, "error", { message: "Escribe tu nombre" });
       const room = type === "create_room" ? createRoom() : rooms.get(code);
       if (!room) return send(ws, "error", { message: "Sala no encontrada" });
-      if (room.players.size >= 20) return send(ws, "error", { message: "La sala está llena (máx. 20)" });
+      if (room.players.size >= MAX_PLAYERS) return send(ws, "error", { message: `La sala está llena (máx. ${MAX_PLAYERS})` });
       if (room.phase !== "lobby" && !room.paused)
         return send(ws, "error", { message: "Hay una ronda en curso. Únete en la sala de espera." });
       return attach(ws, room, room.addPlayer(name, type === "create_room"));
@@ -212,7 +212,7 @@ function handleMessage(
     }
     case "add_bots": {
       if (!me.isHost || (room.phase !== "lobby" && !room.paused)) break;
-      while (room.onlineCount < 4 && room.players.size < 20 &&
+      while (room.onlineCount < 4 && room.players.size < MAX_PLAYERS &&
              (room.phase === "lobby" || room.paused)) room.addBot();
       broadcast(room);
       break;

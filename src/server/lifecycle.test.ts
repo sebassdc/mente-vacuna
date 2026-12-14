@@ -14,7 +14,7 @@ function setup(size: number) {
   return { room, players, changed };
 }
 
-describe.each([3, 5, 20])("salas de %i jugadores", size => {
+describe.each([3, 5, 20, 30])("salas de %i jugadores", size => {
   it.each(["lobby", "secret_answer", "reveal_grouping", "round_result", "game_over"])(
     "deja salir al anfitrión y al resto en %s", phase => {
       const { room, players } = setup(size);

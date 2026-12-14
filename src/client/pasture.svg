@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 430" preserveAspectRatio="none">
+  <defs>
+    <g id="hills">
+      <path d="M0 106Q60 91 93 130Q127 112 148 135Q235 62 320 139Q376 68 468 149Q575 115 640 168Q815 83 1010 157Q1082 106 1167 111Q1217 34 1323 105Q1404 52 1483 102Q1580 46 1600 63V430H0Z" fill="#80bd85"/>
+      <path d="M0 162Q331 117 822 240Q1107 136 1600 151V430H0Z" fill="#c1d85b"/>
+      <path d="M0 215Q245 147 682 247T1600 200V430H0Z" fill="#81bc63"/>
+    </g>
+    <g id="tuft" fill="#327b52"><path d="M0 0q2-21-13-31Q4-27 6-9q1-21 16-25L12-2q3-9 23-10L21 0Z"/></g>
+    <g id="fence" stroke="#1c4d3e" stroke-linejoin="round" stroke-width="5">
+      <path d="M-16 190L490 291v18L-18 221ZM-18 245l496 83v16L-18 279Z" fill="#bb673a"/>
+      <path d="M-13 194l500 101" stroke="#ffc85a" fill="none"/>
+      <path d="M46 319L24 167l17-17 20 10L84 333ZM189 338l-14-135 14-14 18 11 15 143ZM327 356l-13-120 14-10 11 8 13 120Z" fill="#e89547"/>
+      <path d="M32 172l14 100m136-63 12 104m126-71 8 74" stroke="#ffcc69"/>
+      <path d="M46 210h3m5 55h3m136-26h2m4 51h2m127-24h2" stroke-width="7"/>
+    </g>
+  </defs>
+  <use href="#hills"/>
+  <g transform="translate(1358 70) rotate(4)" stroke="#235546" stroke-width="5" stroke-linejoin="round">
+    <path fill="#d55131" d="M0 114V50L52 9l97 5 36 50v50Z"/>
+    <path fill="#fc7950" d="M0 114V57L51 7l43 53v54Z"/>
+    <path stroke="#ffe9b1" stroke-width="6" fill="#ac4436" d="M26 112V69h42v44m-42-44 42 42m0-42-42 42M39 42h18v13H39Z"/>
+    <path fill="#235546" d="M-9 65l19-44L47-6l100 6 29 28 21 42-99-3-19-40L48 6 21 27 2 68Z"/>
+  </g>
+  <path fill="#5ba656" d="M0 255Q428 320 925 256Q1401 171 1600 163V430H0Z"/>
+  <path fill="#95c648" d="M923 270Q1522 171 1600 178V164Q1220 203 923 270Z"/>
+  <use href="#fence"/><use href="#fence" transform="translate(1600 17) scale(-1 .96)"/>
+  <path fill="#347d50" d="M0 301Q85 267 157 326Q264 299 355 359Q680 305 821 376Q990 319 1220 338Q1310 279 1389 301Q1493 288 1600 251V430H0Z"/>
+  <use href="#tuft" x="114" y="323"/><use href="#tuft" x="291" y="338"/><use href="#tuft" x="1320" y="305"/><use href="#tuft" x="1510" y="286"/>
+  <path fill="#205741" d="M0 345Q129 325 271 395Q884 446 1390 360Q1531 305 1600 323V430H0Z"/>
+  <path fill="#fcdc66" d="M70 335l12-11-9 18zm22-8 15-3-13 10zm119 30 13-11-7 14zm1241-42 25-15-19 21zm-28-1 12-18-5 19z"/>
+</svg>

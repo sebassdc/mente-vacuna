@@ -37,15 +37,28 @@ async function enter(code, name) {
 }
 
 try {
-  for (const size of [3, 5, 20]) {
+  for (const size of [3, 5, 20, 30]) {
     const host = await enter(null, "Ana");
     const { code } = host;
     const guests = await Promise.all(Array.from({ length: size - 1 }, (_, i) => enter(code, "Jugador " + i)));
-    await host.state(s => s.players.length === size);
+    const full = await host.state(s => s.players.length === size);
     const spare = await open();
-    if (size === 20) {
+    if (size === 30) {
       spare.send("join_room", { code, name: "Extra" });
-      assert.match((await spare.read("error")).message, /llena/);
+      assert.match((await spare.read("error")).message, /llena.*30/);
+      const lastId = full.public.players.at(-1).id;
+      const index = guests.findIndex(g => g.playerId === lastId);
+      const last = guests[index];
+      last.ws.terminate();
+      await host.state(s => s.players.some(p => p.id === lastId && !p.connected));
+      spare.send("join_room", { code, name: "Extra" });
+      assert.match((await spare.read("error")).message, /llena.*30/);
+      const back = await open();
+      back.send("reconnect", { code, token: last.token });
+      const joined = await back.read("joined");
+      assert.equal(joined.playerId, lastId);
+      guests[index] = { ...back, ...joined };
+      await host.state(s => s.players.length === size && s.players.every(p => p.connected));
     }
     host.send("start_round", { customQuestion: "¿Un color?" });
     for (const client of [host, ...guests]) {
@@ -54,7 +67,8 @@ try {
     }
     await host.state(s => s.phase === "reveal_grouping");
     host.send("confirm_scores");
-    await Promise.all([host, ...guests].map(c => c.state(s => s.phase === "round_result")));
+    const results = await Promise.all([host, ...guests].map(c => c.state(s => s.phase === "round_result")));
+    for (const result of results) assert.equal(result.public.round.lastScoringSummary.majorityPlayerIds.length, size);
     for (const guest of guests) guest.send("leave_room");
     await Promise.all(guests.map(c => c.read("left_room")));
     const last = await host.state(s => s.players.length === 1);
